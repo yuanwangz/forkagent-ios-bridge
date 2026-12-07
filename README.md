@@ -12,7 +12,7 @@ Lightweight, stateless stdio JSON-Lines bridge for wireless iOS Remote Pairing /
   - Touch & hardware input (`universalhidservice`, `indigo` HID, `displayservice` media guard, `pasteboardservice` Unicode paste).
   - App discovery & launch (`appservice`).
   - Single-RTT `act_and_observe` composite call.
-- Stateless process lifecycle: loads `--pairing` into memory on startup and gracefully stops the device media stream on `close` / EOF / `SIGINT` / `SIGTERM`.
+- Stateless process lifecycle: loads `--pairing` into memory on startup, supports `pause_media` and `--media-idle-ms` auto-stop to keep the phone cool while preserving the lightweight RSD tunnel, and preemptively stops the device media stream on `close` / EOF / `SIGINT` / `SIGTERM`.
 
 ## Usage
 

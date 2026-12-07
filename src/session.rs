@@ -9,7 +9,7 @@ use idevice::core_device::{
 use idevice::{ReadWrite, RsdService};
 use serde_json::{Value, json};
 
-use crate::hid::{HidSession, can_type_ascii};
+use crate::hid::{HidClients, MediaGuard, can_type_ascii};
 use crate::screen::encode_screenshot;
 use crate::tunnel::TunnelConnection;
 
@@ -18,9 +18,13 @@ const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "pu
 pub struct BridgeSession {
     tunnel: TunnelConnection,
     screen: ScreenSize,
+    scale: f64,
+    screen_verified: bool,
     rotation: Rotation,
     ax: Option<ictl_ax::Session<Box<dyn ReadWrite>>>,
-    hid: Option<HidSession>,
+    media: Option<MediaGuard>,
+    hid: Option<HidClients>,
+    last_hid_at: Option<tokio::time::Instant>,
     screenshot: Option<ScreenCaptureServiceClient<Box<dyn ReadWrite>>>,
     app_service: Option<AppServiceClient<Box<dyn ReadWrite>>>,
     paste_writer: Option<PasteboardServiceClient<Box<dyn ReadWrite>>>,
@@ -31,15 +35,17 @@ pub struct BridgeSession {
 
 impl BridgeSession {
     pub fn new(tunnel: TunnelConnection) -> Self {
+        let (width, height, scale) = default_screen_for_product(tunnel.product_type.as_deref());
         Self {
             tunnel,
-            screen: ScreenSize {
-                width: 0.0,
-                height: 0.0,
-            },
+            screen: ScreenSize { width, height },
+            scale,
+            screen_verified: false,
             rotation: Rotation::Portrait,
             ax: None,
+            media: None,
             hid: None,
+            last_hid_at: None,
             screenshot: None,
             app_service: None,
             paste_writer: None,
@@ -49,7 +55,9 @@ impl BridgeSession {
         }
     }
 
-    pub async fn hello_info(&mut self) -> Value {
+    /// Returns lightweight tunnel/RSD metadata immediately without probing AX or
+    /// capturing a screenshot, eliminating 30s hello stalls on heavy apps.
+    pub fn hello_info(&self) -> Value {
         let has_ax = self.tunnel.handshake.services.contains_key(ictl_ax::SERVICE);
         let has_hid = self
             .tunnel
@@ -67,15 +75,6 @@ impl BridgeSession {
             .services
             .contains_key("com.apple.coredevice.appservice");
 
-        // Probe initial logical screen dimensions cleanly (AX root frame preferred,
-        // fallback to screenshot pixel dimensions / device scale).
-        if has_ax {
-            let _ = self.probe_screen_from_ax().await;
-        }
-        if !self.has_screen_size() && has_screen {
-            let _ = self.screenshot(320, "jpeg", 60).await;
-        }
-
         let orientation = if self.rotation.is_landscape() {
             "landscape"
         } else {
@@ -90,6 +89,8 @@ impl BridgeSession {
             "ios_version": self.tunnel.os_version,
             "width": self.screen.width.round() as u32,
             "height": self.screen.height.round() as u32,
+            "scale": self.scale,
+            "screen_estimated": !self.screen_verified,
             "orientation": orientation,
             "ax_supported": has_ax,
             "has_hid": has_hid,
@@ -98,15 +99,24 @@ impl BridgeSession {
         })
     }
 
-    fn has_screen_size(&self) -> bool {
-        self.screen.width > 1.0 && self.screen.height > 1.0
+    pub fn media_idle_deadline(&self, idle: Duration) -> Option<tokio::time::Instant> {
+        if self.media.is_some() {
+            self.last_hid_at.map(|t| t + idle)
+        } else {
+            None
+        }
     }
 
-    fn is_ipad(&self) -> bool {
-        self.tunnel
-            .product_type
-            .as_deref()
-            .is_some_and(|p| p.starts_with("iPad"))
+    /// Stops the phone's HEVC screen media stream and releases HID clients while
+    /// keeping the lightweight RSD tunnel, AX, screenshot and app-list caches warm.
+    pub async fn pause_media(&mut self) -> bool {
+        self.hid = None;
+        self.last_hid_at = None;
+        if let Some(m) = self.media.take() {
+            m.stop().await;
+            return true;
+        }
+        false
     }
 
     fn update_screen_from_frame(&mut self, w: f64, h: f64) {
@@ -120,23 +130,8 @@ impl BridgeSession {
             } else {
                 Rotation::Portrait
             };
+            self.screen_verified = true;
         }
-    }
-
-    async fn probe_screen_from_ax(&mut self) -> Result<(), String> {
-        let ax = self.ensure_ax().await?;
-        let app = ax
-            .frontmost_app_within(Duration::from_secs(4))
-            .await
-            .map_err(|e| format!("frontmost_app: {e}"))?;
-        let (els, _) = ax
-            .walk_report(app, 8, Duration::from_secs(2), 0)
-            .await
-            .map_err(|e| format!("ax probe: {e}"))?;
-        if let Some(f) = els.first().and_then(|e| e.frame) {
-            self.update_screen_from_frame(f.2, f.3);
-        }
-        Ok(())
     }
 
     async fn ensure_ax(&mut self) -> Result<&ictl_ax::Session<Box<dyn ReadWrite>>, String> {
@@ -150,14 +145,14 @@ impl BridgeSession {
                 .map(|s| s.port)
                 .ok_or_else(|| format!("device RSD missing {}", ictl_ax::SERVICE))?;
             let stream = tokio::time::timeout(
-                Duration::from_secs(8),
+                Duration::from_secs(5),
                 self.tunnel.adapter.connect(port),
             )
             .await
             .map_err(|_| "ax connect timed out".to_string())?
             .map_err(|e| format!("ax tcp connect: {e}"))?;
             let boxed: Box<dyn ReadWrite> = Box::new(stream);
-            let sess = ictl_ax::Session::connect(boxed, Duration::from_secs(10))
+            let sess = ictl_ax::Session::connect(boxed, Duration::from_secs(6))
                 .await
                 .map_err(|e| format!("ax handshake: {e}"))?;
             self.ax = Some(sess);
@@ -165,11 +160,27 @@ impl BridgeSession {
         Ok(self.ax.as_ref().unwrap())
     }
 
-    async fn ensure_hid(&mut self) -> Result<&mut HidSession, String> {
-        if self.hid.is_none() {
-            let h = HidSession::open(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await?;
-            self.hid = Some(h);
+    async fn ensure_hid(&mut self) -> Result<&mut HidClients, String> {
+        if self.media.is_none() {
+            let guard =
+                MediaGuard::start(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await?;
+            // Store immediately so any cancellation from this point on can still
+            // call `pause_media()` / `shutdown()` and stop the phone's encoder.
+            self.media = Some(guard);
+            self.last_hid_at = Some(tokio::time::Instant::now());
         }
+        if self.hid.is_none() {
+            match HidClients::connect(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await {
+                Ok(h) => {
+                    self.hid = Some(h);
+                }
+                Err(e) => {
+                    self.pause_media().await;
+                    return Err(e);
+                }
+            }
+        }
+        self.last_hid_at = Some(tokio::time::Instant::now());
         Ok(self.hid.as_mut().unwrap())
     }
 
@@ -178,7 +189,7 @@ impl BridgeSession {
     ) -> Result<&mut AppServiceClient<Box<dyn ReadWrite>>, String> {
         if self.app_service.is_none() {
             let c = tokio::time::timeout(
-                Duration::from_secs(10),
+                Duration::from_secs(8),
                 AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake),
             )
             .await
@@ -194,7 +205,7 @@ impl BridgeSession {
             return Some(pid);
         }
         let client = self.ensure_app_service().await.ok()?;
-        let procs = tokio::time::timeout(Duration::from_secs(5), client.list_processes())
+        let procs = tokio::time::timeout(Duration::from_secs(4), client.list_processes())
             .await
             .ok()?
             .ok()?;
@@ -217,14 +228,14 @@ impl BridgeSession {
             self.springboard_pid
         };
 
-        let (app, els, cutoff, overlays) = {
+        let ax_res = async {
             let ax = self.ensure_ax().await?;
             let app = ax
-                .frontmost_app_within(Duration::from_secs(6))
+                .frontmost_app_within(Duration::from_secs(3))
                 .await
                 .map_err(|e| format!("frontmost_app: {e}"))?;
             let (els, cutoff) = ax
-                .walk_report(app, 400, Duration::from_secs(5), 0)
+                .walk_report(app, 400, Duration::from_secs(3), 0)
                 .await
                 .map_err(|e| format!("ax walk: {e}"))?;
 
@@ -232,37 +243,39 @@ impl BridgeSession {
             if include_overlays
                 && let Some(spid) = sb_pid
                 && spid != app.pid
-                && let Ok(sb_ref) = ax.app_object_within(spid, Duration::from_secs(2)).await
+                && let Ok(sb_ref) = ax.app_object_within(spid, Duration::from_millis(1500)).await
                 && sb_ref.pid == spid
                 && let Ok((ov, _)) = ax
                     .walk_report(
                         sb_ref,
                         80,
-                        Duration::from_secs(2),
+                        Duration::from_millis(1500),
                         ictl_ax::tree::trait_bit::STATUS_BAR,
                     )
                     .await
             {
                 overlays = ov;
             }
-            (app, els, cutoff, overlays)
+            Ok::<_, String>((app, els, cutoff, overlays))
+        }
+        .await;
+
+        let (app, els, cutoff, overlays) = match ax_res {
+            Ok(v) => v,
+            Err(e) => {
+                // Drop stale/hung AX session so future snapshots reconnect cleanly.
+                if let Some(old) = self.ax.take() {
+                    old.close().await;
+                }
+                return Err(e);
+            }
         };
 
         if let Some(f) = els.first().and_then(|e| e.frame) {
             self.update_screen_from_frame(f.2, f.3);
         }
-        if !self.has_screen_size() {
-            let _ = self.screenshot(320, "jpeg", 60).await;
-        }
 
-        let screen = if self.has_screen_size() {
-            self.screen
-        } else {
-            ScreenSize {
-                width: 393.0,
-                height: 852.0,
-            }
-        };
+        let screen = self.screen;
         let springboard_front = sb_pid == Some(app.pid);
         let app_label = els
             .first()
@@ -428,12 +441,13 @@ impl BridgeSession {
         };
 
         let shot = encode_screenshot(&png, max_px, format, quality)?;
-        if !self.has_screen_size() && shot.raw_width > 0 && shot.raw_height > 0 {
-            let scale = if self.is_ipad() { 2.0 } else { 3.0 };
-            self.update_screen_from_frame(
-                (shot.raw_width as f64 / scale).round(),
-                (shot.raw_height as f64 / scale).round(),
-            );
+        if shot.raw_width > 0 && shot.raw_height > 0 {
+            let lw = (shot.raw_width as f64 / self.scale).round();
+            let lh = (shot.raw_height as f64 / self.scale).round();
+            let orient_changed = (lw > lh) != self.rotation.is_landscape();
+            if !self.screen_verified || orient_changed {
+                self.update_screen_from_frame(lw, lh);
+            }
         }
 
         Ok(json!({
@@ -443,6 +457,8 @@ impl BridgeSession {
             "height": shot.height,
             "raw_width": shot.raw_width,
             "raw_height": shot.raw_height,
+            "logical_width": self.screen.width.round() as u32,
+            "logical_height": self.screen.height.round() as u32,
         }))
     }
 
@@ -521,21 +537,21 @@ impl BridgeSession {
     }
 
     pub async fn type_text(&mut self, text: &str, point: Option<(f64, f64)>) -> Result<(), String> {
-        if !self.has_screen_size() {
-            let _ = self.probe_screen_from_ax().await;
-        }
         let screen = self.screen;
         let rotation = self.rotation;
 
         if let Some((x, y)) = point {
             let hid = self.ensure_hid().await?;
             hid.tap(x, y, screen, rotation).await?;
+            self.last_hid_at = Some(tokio::time::Instant::now());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
         if can_type_ascii(text) {
             let hid = self.ensure_hid().await?;
-            return hid.type_ascii(text).await;
+            let r = hid.type_ascii(text).await;
+            self.last_hid_at = Some(tokio::time::Instant::now());
+            return r;
         }
 
         // Unicode / long text: write to CoreDevice pasteboard, then Cmd+V via Indigo HID.
@@ -579,17 +595,13 @@ impl BridgeSession {
             Err(_) => return Err("pasteboard set_items timed out".into()),
         }
         let hid = self.hid.as_mut().unwrap();
-        hid.paste_shortcut().await
+        let r = hid.paste_shortcut().await;
+        self.last_hid_at = Some(tokio::time::Instant::now());
+        r
     }
 
     pub async fn execute_action(&mut self, req: &Value) -> Result<Value, String> {
         let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(op, "tap" | "double_tap" | "long_press" | "swipe") && !self.has_screen_size() {
-            let _ = self.probe_screen_from_ax().await;
-            if !self.has_screen_size() {
-                let _ = self.screenshot(320, "jpeg", 60).await;
-            }
-        }
         let screen = self.screen;
         let rotation = self.rotation;
 
@@ -599,6 +611,7 @@ impl BridgeSession {
                 let y = req.get("y").and_then(|v| v.as_f64()).ok_or("tap requires numeric y")?;
                 let hid = self.ensure_hid().await?;
                 hid.tap(x, y, screen, rotation).await?;
+                self.last_hid_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "double_tap" => {
@@ -606,6 +619,7 @@ impl BridgeSession {
                 let y = req.get("y").and_then(|v| v.as_f64()).ok_or("double_tap requires numeric y")?;
                 let hid = self.ensure_hid().await?;
                 hid.double_tap(x, y, screen, rotation).await?;
+                self.last_hid_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "long_press" => {
@@ -614,6 +628,7 @@ impl BridgeSession {
                 let duration_ms = req.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(800);
                 let hid = self.ensure_hid().await?;
                 hid.long_press(x, y, duration_ms, screen, rotation).await?;
+                self.last_hid_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "swipe" => {
@@ -621,6 +636,7 @@ impl BridgeSession {
                 let (from, to) = resolve_swipe_points(req, screen)?;
                 let hid = self.ensure_hid().await?;
                 hid.drag(from, to, duration_ms, screen, rotation).await?;
+                self.last_hid_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "type" => {
@@ -639,6 +655,7 @@ impl BridgeSession {
                 let key = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
                 let hid = self.ensure_hid().await?;
                 hid.press_key(key).await?;
+                self.last_hid_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "open_app" => {
@@ -667,6 +684,10 @@ impl BridgeSession {
             .get("need_shot")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let fallback_shot = req
+            .get("fallback_shot_on_ax_err")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let max_px = req
             .get("max_px")
             .and_then(|v| v.as_u64())
@@ -688,10 +709,28 @@ impl BridgeSession {
         let mut out = serde_json::Map::new();
         out.insert("action".into(), action_res);
 
-        if need_tree && let Ok(snap) = self.snapshot(true).await {
-            out.insert("snapshot".into(), snap);
+        let mut want_shot = need_shot;
+        if need_tree {
+            match self.snapshot(true).await {
+                Ok(snap) => {
+                    let empty = snap
+                        .get("elements")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|a| a.is_empty());
+                    if empty && fallback_shot {
+                        want_shot = true;
+                    }
+                    out.insert("snapshot".into(), snap);
+                }
+                Err(e) => {
+                    out.insert("snapshot_error".into(), Value::String(e));
+                    if fallback_shot {
+                        want_shot = true;
+                    }
+                }
+            }
         }
-        if need_shot && let Ok(shot) = self.screenshot(max_px, "jpeg", 82).await {
+        if want_shot && let Ok(shot) = self.screenshot(max_px, "jpeg", 82).await {
             out.insert("screenshot".into(), shot);
         }
 
@@ -699,9 +738,7 @@ impl BridgeSession {
     }
 
     pub async fn shutdown(&mut self) {
-        if let Some(h) = self.hid.take() {
-            h.close().await;
-        }
+        self.pause_media().await;
         if let Some(a) = self.ax.take() {
             a.close().await;
         }
@@ -783,5 +820,45 @@ fn builtin_app_alias(query: &str) -> Option<&'static str> {
         "files" | "文件" => Some("com.apple.DocumentsApp"),
         "shortcuts" | "快捷指令" => Some("com.apple.shortcuts"),
         _ => None,
+    }
+}
+
+/// Fast logical point size + scale estimate by Apple `ProductType`, avoiding any
+/// blocking AX or screenshot round-trip during `hello`. Verified & overridden on
+/// the first real `snapshot` or `screenshot`.
+pub fn default_screen_for_product(product_type: Option<&str>) -> (f64, f64, f64) {
+    let pt = product_type.unwrap_or("").trim();
+    match pt {
+        "iPhone12,8" | "iPhone14,6" => (375.0, 667.0, 2.0),
+        "iPhone12,1" => (414.0, 896.0, 2.0),
+        "iPhone12,3" => (375.0, 812.0, 3.0),
+        "iPhone12,5" => (414.0, 896.0, 3.0),
+        "iPhone13,1" | "iPhone14,4" => (375.0, 812.0, 3.0),
+        "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5" => {
+            (390.0, 844.0, 3.0)
+        }
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => (428.0, 926.0, 3.0),
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => (393.0, 852.0, 3.0),
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => (430.0, 932.0, 3.0),
+        "iPhone17,1" | "iPhone18,1" | "iPhone18,3" => (402.0, 874.0, 3.0),
+        "iPhone17,2" | "iPhone18,2" => (440.0, 956.0, 3.0),
+        "iPhone18,4" => (420.0, 912.0, 3.0),
+        p if p.starts_with("iPad") => (820.0, 1180.0, 2.0),
+        _ => (393.0, 852.0, 3.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_known_iphone_and_ipad_logical_sizes() {
+        assert_eq!(default_screen_for_product(Some("iPhone13,3")), (390.0, 844.0, 3.0));
+        assert_eq!(default_screen_for_product(Some("iPhone15,2")), (393.0, 852.0, 3.0));
+        assert_eq!(default_screen_for_product(Some("iPhone16,2")), (430.0, 932.0, 3.0));
+        assert_eq!(default_screen_for_product(Some("iPhone17,2")), (440.0, 956.0, 3.0));
+        assert_eq!(default_screen_for_product(Some("iPad14,3")), (820.0, 1180.0, 2.0));
+        assert_eq!(default_screen_for_product(None), (393.0, 852.0, 3.0));
     }
 }

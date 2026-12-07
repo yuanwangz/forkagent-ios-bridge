@@ -2,9 +2,8 @@ use std::time::Duration;
 
 use ictl_ui::{Rotation, ScreenSize};
 use idevice::core_device::{
-    CallInfoBlob, DEFAULT_SCREEN_VIDEO_BITRATE, DisplayServiceClient, build_liveness,
-    build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
-    build_start_video_parameters,
+    CallInfoBlob, DisplayServiceClient, build_liveness, build_screen_audio_offer,
+    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
     hid::{
         ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
         UniversalHidServiceClient,
@@ -15,12 +14,17 @@ use idevice::tcp::handle::AdapterHandle;
 use idevice::{ReadWrite, RsdService};
 
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
+/// Minimum screen video bitrate floor (500 Kbps). We only keep the stream alive
+/// as iOS's HID authorization gate while screenshots use screencaptureservice.
+const MIN_HID_GATE_BITRATE: u32 = 500_000;
 const HID_MAX: f64 = 65535.0;
 const KEY_LEFT_SHIFT: u64 = 0xE1;
 const KEY_LEFT_GUI: u64 = 0xE3;
 
 /// Keeps the CoreDevice screen media stream alive over `jktcp` userspace UDP.
 /// Without an active media stream, iOS silently drops all HID events.
+/// Held independently on [`crate::session::BridgeSession`] so any abrupt cancel
+/// during an in-flight request can still invoke [`MediaGuard::stop`].
 pub struct MediaGuard {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     drain: tokio::task::JoinHandle<()>,
@@ -79,11 +83,9 @@ impl MediaGuard {
 
         let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-        // Keep video bitrate modest since we only hold the stream as a HID gate
-        // and take screenshots via screencaptureservice.
-        let bitrate = (DEFAULT_SCREEN_VIDEO_BITRATE / 4).max(500_000);
-        let video_offer = build_screen_video_offer(&video_call_id, &call_info, ssrc, bitrate)
-            .map_err(|e| format!("video offer: {e}"))?;
+        let video_offer =
+            build_screen_video_offer(&video_call_id, &call_info, ssrc, MIN_HID_GATE_BITRATE)
+                .map_err(|e| format!("video offer: {e}"))?;
         let video_params = build_start_video_parameters(
             &receiver_ip,
             video_port,
@@ -111,12 +113,12 @@ impl MediaGuard {
         match started {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
+                let _ = tokio::time::timeout(Duration::from_secs(4), client.stop_media_stream())
                     .await;
                 return Err(e);
             }
             Err(_) => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_media_stream())
+                let _ = tokio::time::timeout(Duration::from_secs(4), client.stop_media_stream())
                     .await;
                 return Err("start media stream timed out".into());
             }
@@ -155,63 +157,39 @@ impl MediaGuard {
 
     pub async fn stop(mut self) {
         self.drain.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.client.stop_media_stream()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), self.client.stop_media_stream()).await;
     }
 }
 
-pub struct HidSession {
-    media: MediaGuard,
+pub struct HidClients {
     touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
 }
 
-impl HidSession {
-    pub async fn open(
+impl HidClients {
+    pub async fn connect(
         adapter: &mut AdapterHandle,
         handshake: &mut RsdHandshake,
     ) -> Result<Self, String> {
-        let media = MediaGuard::start(adapter, handshake).await?;
         tokio::time::sleep(Duration::from_millis(250)).await;
 
-        let touch = match tokio::time::timeout(
+        let touch = tokio::time::timeout(
             Duration::from_secs(10),
             UniversalHidServiceClient::connect_rsd(adapter, handshake),
         )
         .await
-        {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => {
-                media.stop().await;
-                return Err(format!("universalhidservice connect: {e}"));
-            }
-            Err(_) => {
-                media.stop().await;
-                return Err("universalhidservice connect timed out".into());
-            }
-        };
+        .map_err(|_| "universalhidservice connect timed out".to_string())?
+        .map_err(|e| format!("universalhidservice connect: {e}"))?;
 
-        let indigo = match tokio::time::timeout(
+        let indigo = tokio::time::timeout(
             Duration::from_secs(10),
             IndigoHidClient::connect_rsd(adapter, handshake),
         )
         .await
-        {
-            Ok(Ok(i)) => i,
-            Ok(Err(e)) => {
-                media.stop().await;
-                return Err(format!("indigo hid connect: {e}"));
-            }
-            Err(_) => {
-                media.stop().await;
-                return Err("indigo hid connect timed out".into());
-            }
-        };
+        .map_err(|_| "indigo hid connect timed out".to_string())?
+        .map_err(|e| format!("indigo hid connect: {e}"))?;
 
-        Ok(Self {
-            media,
-            touch,
-            indigo,
-        })
+        Ok(Self { touch, indigo })
     }
 
     pub async fn tap(
@@ -404,10 +382,6 @@ impl HidSession {
             .send_keyboard(KEY_LEFT_GUI, ButtonState::Up)
             .await;
         r
-    }
-
-    pub async fn close(self) {
-        self.media.stop().await;
     }
 }
 

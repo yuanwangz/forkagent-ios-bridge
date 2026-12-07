@@ -5,18 +5,25 @@ mod session;
 mod tunnel;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 
 use crate::pairing::parse_endpoints;
 use crate::session::BridgeSession;
 use crate::tunnel::TunnelConnection;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+enum Incoming {
+    Request(Value),
+    BadJson(String),
+}
 
 #[tokio::main]
 async fn main() {
@@ -63,7 +70,7 @@ fn print_usage() {
     eprintln!(
         "forkagent-ios-bridge {VERSION}\n\n\
         USAGE:\n  \
-          forkagent-ios-bridge --pairing <PATH> --endpoints <HOST:PORT,...> [--udid <UDID>] [--connect-timeout-ms 3000]\n  \
+          forkagent-ios-bridge --pairing <PATH> --endpoints <HOST:PORT,...> [--udid <UDID>] [--connect-timeout-ms 3000] [--media-idle-ms 20000]\n  \
           forkagent-ios-bridge pair --host <IP> [--port 49152] [--host-name <NAME>] [--out <PATH>]\n  \
           forkagent-ios-bridge version"
     );
@@ -142,6 +149,9 @@ async fn run_bridge(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(3000)
         .clamp(500, 30_000);
+    let media_idle_ms: u64 = flag_val(args, "--media-idle-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
 
     // Load pairing material into memory immediately on startup so the caller can
     // unlink the temporary 0600 pairing file right after `hello`.
@@ -149,153 +159,295 @@ async fn run_bridge(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("read pairing file {pairing_path}: {e}"))?;
     let endpoints = parse_endpoints(&endpoints_raw);
 
-    let mut stdin = BufReader::new(tokio::io::stdin());
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<Incoming>();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let close_id: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    // Concurrent signal watcher: preempts any in-flight blocking RPC so
+    // `session.shutdown()` always sends `stop_media_stream` before exit.
+    let stop_sig = stop_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_sig.send(true);
+    });
+
+    // Concurrent stdin reader: `close` and EOF trigger immediate preemption.
+    let stop_stdin = stop_tx.clone();
+    let close_id_stdin = Arc::clone(&close_id);
+    tokio::spawn(async move {
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line).await {
+                Ok(0) | Err(_) => {
+                    let _ = stop_stdin.send(true);
+                    break;
+                }
+                Ok(_) => {
+                    let s = line.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(s) {
+                        Ok(v) => {
+                            if v.get("op").and_then(|o| o.as_str()) == Some("close") {
+                                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                                if let Ok(mut g) = close_id_stdin.lock() {
+                                    *g = Some(id);
+                                }
+                                let _ = stop_stdin.send(true);
+                                break;
+                            }
+                            if req_tx.send(Incoming::Request(v)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if req_tx.send(Incoming::BadJson(e.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let mut stdout = tokio::io::stdout();
     let mut session: Option<BridgeSession> = None;
 
-    let mut line = String::new();
     loop {
-        line.clear();
-        let read_res = tokio::select! {
-            _ = shutdown_signal() => {
-                if let Some(s) = session.as_mut() {
-                    s.shutdown().await;
-                }
-                break;
-            }
-            r = stdin.read_line(&mut line) => r,
+        let idle_deadline = if media_idle_ms > 0 {
+            session
+                .as_ref()
+                .and_then(|s| s.media_idle_deadline(Duration::from_millis(media_idle_ms)))
+        } else {
+            None
         };
 
-        let n = match read_res {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if n == 0 {
-            // EOF on stdin: caller closed pipe -> tear down cleanly.
-            if let Some(s) = session.as_mut() {
-                s.shutdown().await;
+        let incoming = match idle_deadline {
+            Some(deadline) => {
+                let mut stop_wait = stop_rx.clone();
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop_wait) => break,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if let Some(s) = session.as_mut() {
+                            s.pause_media().await;
+                        }
+                        continue;
+                    }
+                    m = req_rx.recv() => match m {
+                        Some(x) => x,
+                        None => break,
+                    }
+                }
             }
-            break;
-        }
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(s) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = write_json(
+            None => {
+                let mut stop_wait = stop_rx.clone();
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop_wait) => break,
+                    m = req_rx.recv() => match m {
+                        Some(x) => x,
+                        None => break,
+                    }
+                }
+            }
+        };
+
+        let req = match incoming {
+            Incoming::BadJson(e) => {
+                if write_json(
                     &mut stdout,
-                    &json!({ "id": null, "ok": false, "error": { "code": "BAD_JSON", "message": e.to_string() } }),
+                    &json!({ "id": null, "ok": false, "error": { "code": "BAD_JSON", "message": e } }),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    break;
+                }
                 continue;
             }
+            Incoming::Request(v) => v,
         };
 
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
-        if op == "close" {
-            if let Some(s) = session.as_mut() {
-                s.shutdown().await;
-            }
-            let _ = write_json(&mut stdout, &json!({ "id": id, "ok": true })).await;
-            break;
-        }
-
         if op == "hello" {
             if session.is_none() {
-                match TunnelConnection::connect(
-                    &pairing_bytes,
-                    &endpoints,
-                    expected_udid.as_deref(),
-                    Duration::from_millis(connect_timeout_ms),
-                    &host_name,
-                )
-                .await
-                {
-                    Ok(conn) => {
+                let conn_res = {
+                    let mut stop_wait = stop_rx.clone();
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop(&mut stop_wait) => None,
+                        r = TunnelConnection::connect(
+                            &pairing_bytes,
+                            &endpoints,
+                            expected_udid.as_deref(),
+                            Duration::from_millis(connect_timeout_ms),
+                            &host_name,
+                        ) => Some(r),
+                    }
+                };
+                match conn_res {
+                    None => break,
+                    Some(Ok(conn)) => {
                         session = Some(BridgeSession::new(conn));
                     }
-                    Err(e) => {
-                        let _ = write_json(
+                    Some(Err(e)) => {
+                        if write_json(
                             &mut stdout,
                             &json!({ "id": id, "ok": false, "error": { "code": e.code, "message": e.message } }),
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
                 }
             }
-            let info = session.as_mut().unwrap().hello_info().await;
-            let _ = write_json(&mut stdout, &json!({ "id": id, "ok": true, "data": info })).await;
+            let info = session.as_ref().unwrap().hello_info();
+            if write_json(&mut stdout, &json!({ "id": id, "ok": true, "data": info }))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        if op == "pause_media" {
+            let stopped = match session.as_mut() {
+                Some(s) => s.pause_media().await,
+                None => false,
+            };
+            if write_json(
+                &mut stdout,
+                &json!({ "id": id, "ok": true, "data": { "stopped": stopped } }),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
             continue;
         }
 
         let Some(sess) = session.as_mut() else {
-            let _ = write_json(
+            if write_json(
                 &mut stdout,
                 &json!({ "id": id, "ok": false, "error": { "code": "NOT_CONNECTED", "message": "send hello first" } }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                break;
+            }
             continue;
         };
 
-        let resp = match op {
-            "snapshot" => {
-                let overlays = req
-                    .get("overlays")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                match sess.snapshot(overlays).await {
-                    Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-                    Err(e) => json!({ "id": id, "ok": false, "error": { "code": "SNAPSHOT_FAILED", "message": e } }),
-                }
+        let outcome = {
+            let mut stop_wait = stop_rx.clone();
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop_wait) => None,
+                resp = dispatch_op(sess, op, &req, id) => Some(resp),
             }
-            "screenshot" => {
-                let max_px = req.get("max_px").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
-                let format = req.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg");
-                let quality = req.get("quality").and_then(|v| v.as_u64()).unwrap_or(82) as u8;
-                match sess.screenshot(max_px, format, quality).await {
-                    Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-                    Err(e) => json!({ "id": id, "ok": false, "error": { "code": "SCREENSHOT_FAILED", "message": e } }),
-                }
-            }
-            "act_and_observe" => match sess.act_and_observe(&req).await {
-                Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-                Err(e) => json!({ "id": id, "ok": false, "error": { "code": "ACT_FAILED", "message": e } }),
-            },
-            "tap" | "double_tap" | "long_press" | "swipe" | "type" | "key" | "open_app" => {
-                match sess.execute_action(&req).await {
-                    Ok(v) => {
-                        let mut m = serde_json::Map::new();
-                        m.insert("id".into(), id);
-                        m.insert("ok".into(), Value::Bool(true));
-                        if let Some(d) = v.get("data") {
-                            m.insert("data".into(), d.clone());
-                        }
-                        Value::Object(m)
-                    }
-                    Err(e) => json!({ "id": id, "ok": false, "error": { "code": "ACTION_FAILED", "message": e } }),
-                }
-            }
-            other => json!({
-                "id": id,
-                "ok": false,
-                "error": { "code": "UNKNOWN_OP", "message": format!("unknown op: {other}") }
-            }),
         };
 
-        if write_json(&mut stdout, &resp).await.is_err() {
-            if let Some(s) = session.as_mut() {
-                s.shutdown().await;
+        match outcome {
+            None => break,
+            Some(resp) => {
+                if write_json(&mut stdout, &resp).await.is_err() {
+                    break;
+                }
             }
-            break;
         }
     }
 
+    // Unified guaranteed teardown: always stops the phone's screen media stream
+    // before closing the tunnel and exiting.
+    if let Some(s) = session.as_mut() {
+        s.shutdown().await;
+    }
+    if let Ok(mut g) = close_id.lock()
+        && let Some(cid) = g.take()
+    {
+        let _ = write_json(&mut stdout, &json!({ "id": cid, "ok": true })).await;
+    }
+
     Ok(())
+}
+
+async fn dispatch_op(sess: &mut BridgeSession, op: &str, req: &Value, id: Value) -> Value {
+    match op {
+        "snapshot" => {
+            let overlays = req
+                .get("overlays")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match sess.snapshot(overlays).await {
+                Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                Err(e) => {
+                    json!({ "id": id, "ok": false, "error": { "code": "SNAPSHOT_FAILED", "message": e } })
+                }
+            }
+        }
+        "screenshot" => {
+            let max_px = req.get("max_px").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let format = req.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg");
+            let quality = req.get("quality").and_then(|v| v.as_u64()).unwrap_or(82) as u8;
+            match sess.screenshot(max_px, format, quality).await {
+                Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                Err(e) => {
+                    json!({ "id": id, "ok": false, "error": { "code": "SCREENSHOT_FAILED", "message": e } })
+                }
+            }
+        }
+        "act_and_observe" => match sess.act_and_observe(req).await {
+            Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+            Err(e) => {
+                json!({ "id": id, "ok": false, "error": { "code": "ACT_FAILED", "message": e } })
+            }
+        },
+        "tap" | "double_tap" | "long_press" | "swipe" | "type" | "key" | "open_app" => {
+            match sess.execute_action(req).await {
+                Ok(v) => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("id".into(), id);
+                    m.insert("ok".into(), Value::Bool(true));
+                    if let Some(d) = v.get("data") {
+                        m.insert("data".into(), d.clone());
+                    }
+                    Value::Object(m)
+                }
+                Err(e) => {
+                    json!({ "id": id, "ok": false, "error": { "code": "ACTION_FAILED", "message": e } })
+                }
+            }
+        }
+        other => json!({
+            "id": id,
+            "ok": false,
+            "error": { "code": "UNKNOWN_OP", "message": format!("unknown op: {other}") }
+        }),
+    }
+}
+
+async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 async fn write_json(stdout: &mut tokio::io::Stdout, val: &Value) -> std::io::Result<()> {
