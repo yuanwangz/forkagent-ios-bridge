@@ -164,25 +164,25 @@ mod tests {
 
     #[test]
     fn roundtrip_xml_json_and_b64() {
-        let gen = RpPairingFile::generate("test-host");
-        let xml = gen.to_bytes();
+        let generated = RpPairingFile::generate("test-host");
+        let xml = generated.to_bytes();
         let p1 = parse_pairing_bytes(&xml).expect("xml plist");
-        assert_eq!(p1.identifier(), gen.identifier());
-        assert_eq!(p1.public_key_bytes(), gen.public_key_bytes());
+        assert_eq!(p1.identifier(), generated.identifier());
+        assert_eq!(p1.public_key_bytes(), generated.public_key_bytes());
 
         let b64 = B64.encode(&xml);
         let p2 = parse_pairing_bytes(b64.as_bytes()).expect("base64 plist");
-        assert_eq!(p2.identifier(), gen.identifier());
+        assert_eq!(p2.identifier(), generated.identifier());
 
         let json_str = serde_json::json!({
-            "public_key": B64.encode(gen.public_key_bytes()),
-            "private_key": B64.encode(gen.private_key_bytes()),
-            "identifier": gen.identifier(),
+            "public_key": B64.encode(generated.public_key_bytes()),
+            "private_key": B64.encode(generated.private_key_bytes()),
+            "identifier": generated.identifier(),
         })
         .to_string();
         let p3 = parse_pairing_bytes(json_str.as_bytes()).expect("json pairing");
-        assert_eq!(p3.identifier(), gen.identifier());
-        assert_eq!(p3.private_key_bytes(), gen.private_key_bytes());
+        assert_eq!(p3.identifier(), generated.identifier());
+        assert_eq!(p3.private_key_bytes(), generated.private_key_bytes());
     }
 
     #[test]

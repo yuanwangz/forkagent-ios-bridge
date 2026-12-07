@@ -200,7 +200,6 @@ async fn run_bridge(args: &[String]) -> Result<(), String> {
             if let Some(s) = session.as_mut() {
                 s.shutdown().await;
             }
-            session = None;
             let _ = write_json(&mut stdout, &json!({ "id": id, "ok": true })).await;
             break;
         }

@@ -232,9 +232,9 @@ impl BridgeSession {
             if include_overlays
                 && let Some(spid) = sb_pid
                 && spid != app.pid
-            {
-                let sb_ref = ictl_ax::ObjectRef { pid: spid, uid: 0 };
-                if let Ok((ov, _)) = ax
+                && let Ok(sb_ref) = ax.app_object_within(spid, Duration::from_secs(2)).await
+                && sb_ref.pid == spid
+                && let Ok((ov, _)) = ax
                     .walk_report(
                         sb_ref,
                         80,
@@ -242,9 +242,8 @@ impl BridgeSession {
                         ictl_ax::tree::trait_bit::STATUS_BAR,
                     )
                     .await
-                {
-                    overlays = ov;
-                }
+            {
+                overlays = ov;
             }
             (app, els, cutoff, overlays)
         };
