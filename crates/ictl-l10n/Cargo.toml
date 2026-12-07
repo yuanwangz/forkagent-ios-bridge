@@ -1,0 +1,18 @@
+[package]
+name = "ictl-l10n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Language of user- and agent-facing text (Simplified Chinese or English), chosen by IPHONE_CONTROL_LANG or the system locale"
+
+[dependencies]
+# only `task_local!` (and the runtime under it): the workspace's tokio has every feature, which a crate everything
+# else depends on needn't pull in. Same version as the workspace's
+tokio = { version = "=1.54.1", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "macros"] }

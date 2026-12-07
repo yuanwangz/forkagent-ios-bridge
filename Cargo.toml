@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/ictl-l10n",
+    "crates/ictl-ui",
+    "crates/ictl-ax",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+repository = "https://github.com/yuanwangz/forkagent-ios-bridge"
+homepage = "https://github.com/yuanwangz/forkagent-ios-bridge"
+
+[workspace.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "ring",
+    "remote_pairing",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "dvt",
+    "core_device",
+    "display_stream",
+] }
+jktcp = "=0.1.8"
+tokio = { version = "=1.54.1", features = ["full"] }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+plist = "=1.10.5"
+uuid = { version = "=1.29.3", features = ["v4"] }
+base64 = "=0.23.1"
+thiserror = "=2.0.21"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+quick-xml = "=0.42.0"
+regex = "=1.13.2"
+png = "=0.18.1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+ictl-l10n = { path = "crates/ictl-l10n" }
+ictl-ui = { path = "crates/ictl-ui" }
+ictl-ax = { path = "crates/ictl-ax" }
+
+[package]
+name = "forkagent-ios-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+homepage.workspace = true
+description = "Stateless stdio JSON-Lines iOS Remote Pairing / CoreDevice bridge (route B) for GUI automation"
+
+[[bin]]
+name = "forkagent-ios-bridge"
+path = "src/main.rs"
+
+[dependencies]
+idevice.workspace = true
+jktcp.workspace = true
+ictl-ax.workspace = true
+ictl-ui.workspace = true
+tokio.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+plist.workspace = true
+uuid.workspace = true
+base64.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+png.workspace = true
+image.workspace = true
+
+[patch.crates-io]
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-6" }
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-2" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
