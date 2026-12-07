@@ -1,43 +1,60 @@
 use std::collections::HashSet;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ictl_ui::{Rotation, ScreenSize, TapPoint, Tree, View};
 use idevice::core_device::{
-    AppListEntry, AppServiceClient, GENERAL_PASTEBOARD, ImageFormat, PasteboardServiceClient,
+    AppServiceClient, GENERAL_PASTEBOARD, ImageFormat, PasteboardServiceClient,
     PasteboardSourceMetadata, PasteboardWriteItem, ScreenCaptureServiceClient,
 };
+use idevice::installation_proxy::InstallationProxyClient;
 use idevice::{ReadWrite, RsdService};
 use serde_json::{Value, json};
 
-use crate::hid::{HidClients, MediaGuard, can_type_ascii};
-use crate::screen::encode_screenshot;
+use crate::apps::{
+    AppEntry, looks_like_bundle_id, parse_browse_result, parse_lookup_result, resolve_app,
+};
+use crate::hid::{HidClients, can_type_ascii};
+use crate::media::ScreenMediaStream;
+use crate::screen::{decode_hevc_to_shot, encode_screenshot};
 use crate::tunnel::TunnelConnection;
 
 const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
+const INSTALLATION_PROXY_RSD_SERVICE: &str = "com.apple.mobile.installation_proxy.shim.remote";
+const APPS_CACHE_TTL: Duration = Duration::from_secs(300);
+const APPS_CACHE_REFRESH_MIN_AGE: Duration = Duration::from_secs(10);
 
 pub struct BridgeSession {
     tunnel: TunnelConnection,
+    ffmpeg_path: Option<PathBuf>,
+    video_bitrate: u32,
     screen: ScreenSize,
     scale: f64,
     screen_verified: bool,
     rotation: Rotation,
     ax: Option<ictl_ax::Session<Box<dyn ReadWrite>>>,
-    media: Option<MediaGuard>,
+    media: Option<ScreenMediaStream>,
     hid: Option<HidClients>,
-    last_hid_at: Option<tokio::time::Instant>,
+    last_media_at: Option<tokio::time::Instant>,
     screenshot: Option<ScreenCaptureServiceClient<Box<dyn ReadWrite>>>,
     app_service: Option<AppServiceClient<Box<dyn ReadWrite>>>,
     paste_writer: Option<PasteboardServiceClient<Box<dyn ReadWrite>>>,
     paste_seq: i64,
     springboard_pid: Option<i64>,
-    apps_cache: Option<Vec<AppListEntry>>,
+    apps_cache: Option<(Instant, Vec<AppEntry>)>,
 }
 
 impl BridgeSession {
-    pub fn new(tunnel: TunnelConnection) -> Self {
+    pub fn new(
+        tunnel: TunnelConnection,
+        ffmpeg_path: Option<PathBuf>,
+        video_bitrate: u32,
+    ) -> Self {
         let (width, height, scale) = default_screen_for_product(tunnel.product_type.as_deref());
         Self {
             tunnel,
+            ffmpeg_path,
+            video_bitrate,
             screen: ScreenSize { width, height },
             scale,
             screen_verified: false,
@@ -45,7 +62,7 @@ impl BridgeSession {
             ax: None,
             media: None,
             hid: None,
-            last_hid_at: None,
+            last_media_at: None,
             screenshot: None,
             app_service: None,
             paste_writer: None,
@@ -58,22 +75,12 @@ impl BridgeSession {
     /// Returns lightweight tunnel/RSD metadata immediately without probing AX or
     /// capturing a screenshot, eliminating 30s hello stalls on heavy apps.
     pub fn hello_info(&self) -> Value {
-        let has_ax = self.tunnel.handshake.services.contains_key(ictl_ax::SERVICE);
-        let has_hid = self
-            .tunnel
-            .handshake
-            .services
-            .contains_key("com.apple.coredevice.hid.universalhidservice");
-        let has_screen = self
-            .tunnel
-            .handshake
-            .services
-            .contains_key("com.apple.coredevice.screencaptureservice");
-        let has_app = self
-            .tunnel
-            .handshake
-            .services
-            .contains_key("com.apple.coredevice.appservice");
+        let services = &self.tunnel.handshake.services;
+        let has_ax = services.contains_key(ictl_ax::SERVICE);
+        let has_hid = services.contains_key("com.apple.coredevice.hid.universalhidservice");
+        let has_screen = services.contains_key("com.apple.coredevice.screencaptureservice");
+        let has_app = services.contains_key("com.apple.coredevice.appservice");
+        let has_installation_proxy = services.contains_key(INSTALLATION_PROXY_RSD_SERVICE);
 
         let orientation = if self.rotation.is_landscape() {
             "landscape"
@@ -82,6 +89,7 @@ impl BridgeSession {
         };
 
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "endpoint": self.tunnel.endpoint,
             "udid": self.tunnel.udid,
             "name": self.tunnel.name,
@@ -96,12 +104,14 @@ impl BridgeSession {
             "has_hid": has_hid,
             "has_screen": has_screen,
             "has_app": has_app,
+            "has_installation_proxy": has_installation_proxy,
+            "has_ffmpeg": self.ffmpeg_path.is_some(),
         })
     }
 
     pub fn media_idle_deadline(&self, idle: Duration) -> Option<tokio::time::Instant> {
         if self.media.is_some() {
-            self.last_hid_at.map(|t| t + idle)
+            self.last_media_at.map(|t| t + idle)
         } else {
             None
         }
@@ -111,7 +121,7 @@ impl BridgeSession {
     /// keeping the lightweight RSD tunnel, AX, screenshot and app-list caches warm.
     pub async fn pause_media(&mut self) -> bool {
         self.hid = None;
-        self.last_hid_at = None;
+        self.last_media_at = None;
         if let Some(m) = self.media.take() {
             m.stop().await;
             return true;
@@ -131,6 +141,30 @@ impl BridgeSession {
                 Rotation::Portrait
             };
             self.screen_verified = true;
+        }
+    }
+
+    fn sync_orientation_from_pixels(&mut self, px_w: u32, px_h: u32) {
+        if px_w == 0 || px_h == 0 {
+            return;
+        }
+        let landscape = px_w > px_h;
+        if landscape != self.rotation.is_landscape() {
+            let p_min = self.screen.width.min(self.screen.height);
+            let p_max = self.screen.width.max(self.screen.height);
+            if landscape {
+                self.screen = ScreenSize {
+                    width: p_max,
+                    height: p_min,
+                };
+                self.rotation = Rotation::TopToLeft;
+            } else {
+                self.screen = ScreenSize {
+                    width: p_min,
+                    height: p_max,
+                };
+                self.rotation = Rotation::Portrait;
+            }
         }
     }
 
@@ -160,15 +194,24 @@ impl BridgeSession {
         Ok(self.ax.as_ref().unwrap())
     }
 
-    async fn ensure_hid(&mut self) -> Result<&mut HidClients, String> {
+    async fn ensure_media(&mut self) -> Result<(), String> {
         if self.media.is_none() {
-            let guard =
-                MediaGuard::start(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await?;
+            let stream = ScreenMediaStream::start(
+                &mut self.tunnel.adapter,
+                &mut self.tunnel.handshake,
+                self.video_bitrate,
+            )
+            .await?;
             // Store immediately so any cancellation from this point on can still
             // call `pause_media()` / `shutdown()` and stop the phone's encoder.
-            self.media = Some(guard);
-            self.last_hid_at = Some(tokio::time::Instant::now());
+            self.media = Some(stream);
         }
+        self.last_media_at = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    async fn ensure_hid(&mut self) -> Result<&mut HidClients, String> {
+        self.ensure_media().await?;
         if self.hid.is_none() {
             match HidClients::connect(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await {
                 Ok(h) => {
@@ -180,7 +223,7 @@ impl BridgeSession {
                 }
             }
         }
-        self.last_hid_at = Some(tokio::time::Instant::now());
+        self.last_media_at = Some(tokio::time::Instant::now());
         Ok(self.hid.as_mut().unwrap())
     }
 
@@ -329,8 +372,6 @@ impl BridgeSession {
                     "height": e.visible.h.round().max(1.0),
                 }),
                 TapPoint::Moved { at: (tx, ty), .. } => {
-                    // Center bounds around the unobstructed tap point so downstream
-                    // center-of-bounds clicking hits the uncovered point cleanly.
                     let half_w = (e.visible.w / 2.0).min(20.0).max(2.0);
                     let half_h = (e.visible.h / 2.0).min(20.0).max(2.0);
                     json!({
@@ -393,6 +434,75 @@ impl BridgeSession {
         format: &str,
         quality: u8,
     ) -> Result<Value, String> {
+        let mut hevc_err: Option<String> = None;
+
+        if let Some(ffmpeg) = self.ffmpeg_path.clone() {
+            match self
+                .screenshot_via_hevc(&ffmpeg, max_px, format, quality)
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    tracing::warn!(
+                        "HEVC screenshot failed, falling back to screencaptureservice: {e}"
+                    );
+                    hevc_err = Some(e);
+                }
+            }
+        }
+
+        match self
+            .screenshot_via_png_fallback(max_px, format, quality)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(png_err) => match hevc_err {
+                Some(he) => Err(format!("hevc: {he}; png fallback: {png_err}")),
+                None => Err(png_err),
+            },
+        }
+    }
+
+    async fn screenshot_via_hevc(
+        &mut self,
+        ffmpeg: &std::path::Path,
+        max_px: u32,
+        format: &str,
+        quality: u8,
+    ) -> Result<Value, String> {
+        self.ensure_media().await?;
+        let feed = self
+            .media
+            .as_ref()
+            .ok_or_else(|| "media stream unavailable".to_string())?
+            .feed();
+        let snap = feed.grab_snapshot().await?;
+        let logical = Some((self.screen.width, self.screen.height));
+        let shot = decode_hevc_to_shot(ffmpeg, &snap.frames, logical, max_px, format, quality)
+            .await?;
+        self.sync_orientation_from_pixels(shot.width, shot.height);
+        self.last_media_at = Some(tokio::time::Instant::now());
+
+        Ok(json!({
+            "format": shot.format,
+            "base64": shot.base64,
+            "width": shot.width,
+            "height": shot.height,
+            "raw_width": shot.raw_width,
+            "raw_height": shot.raw_height,
+            "logical_width": self.screen.width.round() as u32,
+            "logical_height": self.screen.height.round() as u32,
+            "source": "hevc",
+        }))
+    }
+
+    async fn screenshot_via_png_fallback(
+        &mut self,
+        max_px: u32,
+        format: &str,
+        quality: u8,
+    ) -> Result<Value, String> {
+        let was_reused = self.screenshot.is_some();
         let mut client = match self.screenshot.take() {
             Some(c) => c,
             None => tokio::time::timeout(
@@ -417,7 +527,16 @@ impl BridgeSession {
                 self.screenshot = Some(client);
                 data
             }
-            _ => {
+            Err(_) => {
+                // Never reconnect and send a second multi-MB PNG request after a timeout;
+                // it only doubles the stall on slow/congested links.
+                return Err("screenshot capture timed out after 12s".into());
+            }
+            Ok(Err(e)) if !was_reused => {
+                return Err(format!("screenshot capture: {e}"));
+            }
+            Ok(Err(_)) => {
+                // Reused connection closed/reset by peer: reconnect once cleanly.
                 let mut c2 = tokio::time::timeout(
                     Duration::from_secs(10),
                     ScreenCaptureServiceClient::connect_rsd(
@@ -433,7 +552,7 @@ impl BridgeSession {
                     c2.take_screenshot(None, ImageFormat::Png),
                 )
                 .await
-                .map_err(|_| "screenshot capture timed out".to_string())?
+                .map_err(|_| "screenshot capture timed out after reconnect".to_string())?
                 .map_err(|e| format!("screenshot capture: {e}"))?;
                 self.screenshot = Some(c2);
                 data
@@ -459,7 +578,182 @@ impl BridgeSession {
             "raw_height": shot.raw_height,
             "logical_width": self.screen.width.round() as u32,
             "logical_height": self.screen.height.round() as u32,
+            "source": "png_fallback",
         }))
+    }
+
+    async fn fetch_apps_via_installation_proxy(&mut self) -> Result<Vec<AppEntry>, String> {
+        if !self
+            .tunnel
+            .handshake
+            .services
+            .contains_key(INSTALLATION_PROXY_RSD_SERVICE)
+        {
+            return Err(format!("device RSD missing {INSTALLATION_PROXY_RSD_SERVICE}"));
+        }
+
+        // Fast path: `Browse` with minimal `ReturnAttributes` shrinks the response
+        // from several megabytes to ~20 KB while preserving localized display names
+        // and `SBAppTags` for hidden-service filtering.
+        let mut opts = plist::Dictionary::new();
+        opts.insert("ApplicationType".into(), plist::Value::String("Any".into()));
+        opts.insert(
+            "ReturnAttributes".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("CFBundleIdentifier".into()),
+                plist::Value::String("CFBundleDisplayName".into()),
+                plist::Value::String("CFBundleName".into()),
+                plist::Value::String("SBAppTags".into()),
+                plist::Value::String("ApplicationType".into()),
+            ]),
+        );
+
+        let browse_err = match tokio::time::timeout(
+            Duration::from_secs(10),
+            InstallationProxyClient::connect_rsd(
+                &mut self.tunnel.adapter,
+                &mut self.tunnel.handshake,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(mut proxy)) => match tokio::time::timeout(
+                Duration::from_secs(12),
+                proxy.browse(Some(plist::Value::Dictionary(opts))),
+            )
+            .await
+            {
+                Ok(Ok(items)) => {
+                    let parsed = parse_browse_result(items);
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
+                    "installation_proxy browse returned empty list".to_string()
+                }
+                Ok(Err(e)) => format!("installation_proxy browse: {e}"),
+                Err(_) => "installation_proxy browse timed out".to_string(),
+            },
+            Ok(Err(e)) => format!("installation_proxy connect: {e}"),
+            Err(_) => "installation_proxy connect timed out".to_string(),
+        };
+
+        // Fallback path on installation_proxy: standard `Lookup` ("Any").
+        let mut proxy = tokio::time::timeout(
+            Duration::from_secs(10),
+            InstallationProxyClient::connect_rsd(
+                &mut self.tunnel.adapter,
+                &mut self.tunnel.handshake,
+            ),
+        )
+        .await
+        .map_err(|_| format!("{browse_err}; lookup connect timed out"))?
+        .map_err(|e| format!("{browse_err}; lookup connect: {e}"))?;
+
+        let lookup = tokio::time::timeout(Duration::from_secs(20), proxy.get_apps(Some("Any"), None))
+            .await
+            .map_err(|_| format!("{browse_err}; lookup timed out"))?
+            .map_err(|e| format!("{browse_err}; lookup: {e}"))?;
+        let parsed = parse_lookup_result(lookup);
+        if parsed.is_empty() {
+            return Err(format!("{browse_err}; lookup returned empty list"));
+        }
+        Ok(parsed)
+    }
+
+    async fn fetch_apps_via_appservice(&mut self) -> Result<Vec<AppEntry>, String> {
+        let client = self.ensure_app_service().await?;
+        let list = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.list_apps(false, true, false, false, true),
+        )
+        .await
+        .map_err(|_| {
+            self.app_service = None;
+            "appservice list_apps timed out".to_string()
+        })?
+        .map_err(|e| {
+            self.app_service = None;
+            format!("appservice list_apps: {e}")
+        })?;
+
+        let mut out: Vec<AppEntry> = list
+            .into_iter()
+            .filter(|a| !a.bundle_identifier.is_empty())
+            .map(|a| {
+                let is_user = !a.bundle_identifier.starts_with("com.apple.");
+                AppEntry {
+                    bundle_id: a.bundle_identifier,
+                    display_name: a.name.trim().to_owned(),
+                    bundle_name: String::new(),
+                    is_user,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_user
+                .cmp(&a.is_user)
+                .then_with(|| a.primary_name().cmp(b.primary_name()))
+                .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+        });
+        Ok(out)
+    }
+
+    async fn ensure_apps_cache(&mut self, force_refresh: bool) -> Result<(), String> {
+        let fresh = self
+            .apps_cache
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < APPS_CACHE_TTL);
+        if !force_refresh && fresh {
+            return Ok(());
+        }
+
+        let ip_err = match self.fetch_apps_via_installation_proxy().await {
+            Ok(apps) => {
+                self.apps_cache = Some((Instant::now(), apps));
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!("installation_proxy app list failed: {e}");
+                e
+            }
+        };
+
+        match self.fetch_apps_via_appservice().await {
+            Ok(apps) => {
+                self.apps_cache = Some((Instant::now(), apps));
+                Ok(())
+            }
+            Err(as_err) => Err(format!(
+                "failed to query installed apps (installation_proxy: {ip_err}; appservice: {as_err})"
+            )),
+        }
+    }
+
+    pub async fn list_apps(
+        &mut self,
+        include_system: bool,
+        force_refresh: bool,
+    ) -> Result<Value, String> {
+        self.ensure_apps_cache(force_refresh).await?;
+        let apps = self
+            .apps_cache
+            .as_ref()
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[]);
+        let items: Vec<Value> = apps
+            .iter()
+            .filter(|a| include_system || a.is_user)
+            .map(|a| {
+                json!({
+                    "bundle_id": a.bundle_id,
+                    "name": a.primary_name(),
+                    "display_name": a.display_name,
+                    "bundle_name": a.bundle_name,
+                    "type": if a.is_user { "user" } else { "system" },
+                })
+            })
+            .collect();
+        Ok(json!({ "count": items.len(), "apps": items }))
     }
 
     pub async fn open_app(&mut self, app_query: &str) -> Result<Value, String> {
@@ -487,7 +781,6 @@ impl BridgeSession {
             {
                 Ok(Ok(resp)) => resp.pid,
                 Ok(Err(e)) => {
-                    // Drop cached connection on error so next call reconnects cleanly.
                     self.app_service = None;
                     return Err(format!("launch {bundle_id}: {e}"));
                 }
@@ -501,39 +794,32 @@ impl BridgeSession {
     }
 
     async fn resolve_bundle_id(&mut self, query: &str) -> Result<String, String> {
-        if query.contains('.') && !query.contains(' ') {
+        if looks_like_bundle_id(query) {
             return Ok(query.to_string());
         }
-        if let Some(known) = builtin_app_alias(query) {
-            return Ok(known.to_string());
+
+        let cache_age = self.apps_cache.as_ref().map(|(at, _)| at.elapsed());
+        self.ensure_apps_cache(false).await?;
+        if let Some((_, apps)) = self.apps_cache.as_ref()
+            && let Some(hit) = resolve_app(query, apps)
+        {
+            return Ok(hit.bundle_id.clone());
         }
-        if self.apps_cache.is_none() {
-            let client = self.ensure_app_service().await?;
-            if let Ok(Ok(apps)) = tokio::time::timeout(
-                Duration::from_secs(10),
-                client.list_apps(false, true, false, false, true),
-            )
-            .await
+
+        // If the cache was non-fresh when we missed, refresh once in case the app was just installed.
+        if cache_age.is_some_and(|age| age >= APPS_CACHE_REFRESH_MIN_AGE) {
+            self.ensure_apps_cache(true).await?;
+            if let Some((_, apps)) = self.apps_cache.as_ref()
+                && let Some(hit) = resolve_app(query, apps)
             {
-                self.apps_cache = Some(apps);
+                return Ok(hit.bundle_id.clone());
             }
         }
-        if let Some(apps) = self.apps_cache.as_ref() {
-            let needle = query.to_lowercase();
-            if let Some(a) = apps
-                .iter()
-                .find(|a| a.name.to_lowercase() == needle || a.bundle_identifier.to_lowercase() == needle)
-            {
-                return Ok(a.bundle_identifier.clone());
-            }
-            if let Some(a) = apps
-                .iter()
-                .find(|a| a.name.to_lowercase().contains(&needle) || a.bundle_identifier.to_lowercase().contains(&needle))
-            {
-                return Ok(a.bundle_identifier.clone());
-            }
-        }
-        Err(format!("app not found on device: {query:?}"))
+
+        let total = self.apps_cache.as_ref().map_or(0, |(_, v)| v.len());
+        Err(format!(
+            "app not found on device: {query:?} (searched {total} installed apps)"
+        ))
     }
 
     pub async fn type_text(&mut self, text: &str, point: Option<(f64, f64)>) -> Result<(), String> {
@@ -543,14 +829,14 @@ impl BridgeSession {
         if let Some((x, y)) = point {
             let hid = self.ensure_hid().await?;
             hid.tap(x, y, screen, rotation).await?;
-            self.last_hid_at = Some(tokio::time::Instant::now());
+            self.last_media_at = Some(tokio::time::Instant::now());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
         if can_type_ascii(text) {
             let hid = self.ensure_hid().await?;
             let r = hid.type_ascii(text).await;
-            self.last_hid_at = Some(tokio::time::Instant::now());
+            self.last_media_at = Some(tokio::time::Instant::now());
             return r;
         }
 
@@ -596,7 +882,7 @@ impl BridgeSession {
         }
         let hid = self.hid.as_mut().unwrap();
         let r = hid.paste_shortcut().await;
-        self.last_hid_at = Some(tokio::time::Instant::now());
+        self.last_media_at = Some(tokio::time::Instant::now());
         r
     }
 
@@ -611,7 +897,7 @@ impl BridgeSession {
                 let y = req.get("y").and_then(|v| v.as_f64()).ok_or("tap requires numeric y")?;
                 let hid = self.ensure_hid().await?;
                 hid.tap(x, y, screen, rotation).await?;
-                self.last_hid_at = Some(tokio::time::Instant::now());
+                self.last_media_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "double_tap" => {
@@ -619,7 +905,7 @@ impl BridgeSession {
                 let y = req.get("y").and_then(|v| v.as_f64()).ok_or("double_tap requires numeric y")?;
                 let hid = self.ensure_hid().await?;
                 hid.double_tap(x, y, screen, rotation).await?;
-                self.last_hid_at = Some(tokio::time::Instant::now());
+                self.last_media_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "long_press" => {
@@ -628,7 +914,7 @@ impl BridgeSession {
                 let duration_ms = req.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(800);
                 let hid = self.ensure_hid().await?;
                 hid.long_press(x, y, duration_ms, screen, rotation).await?;
-                self.last_hid_at = Some(tokio::time::Instant::now());
+                self.last_media_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "swipe" => {
@@ -636,7 +922,7 @@ impl BridgeSession {
                 let (from, to) = resolve_swipe_points(req, screen)?;
                 let hid = self.ensure_hid().await?;
                 hid.drag(from, to, duration_ms, screen, rotation).await?;
-                self.last_hid_at = Some(tokio::time::Instant::now());
+                self.last_media_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "type" => {
@@ -655,7 +941,7 @@ impl BridgeSession {
                 let key = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
                 let hid = self.ensure_hid().await?;
                 hid.press_key(key).await?;
-                self.last_hid_at = Some(tokio::time::Instant::now());
+                self.last_media_at = Some(tokio::time::Instant::now());
                 Ok(json!({ "ok": true }))
             }
             "open_app" => {
@@ -730,8 +1016,15 @@ impl BridgeSession {
                 }
             }
         }
-        if want_shot && let Ok(shot) = self.screenshot(max_px, "jpeg", 82).await {
-            out.insert("screenshot".into(), shot);
+        if want_shot {
+            match self.screenshot(max_px, "jpeg", 82).await {
+                Ok(shot) => {
+                    out.insert("screenshot".into(), shot);
+                }
+                Err(e) => {
+                    out.insert("screenshot_error".into(), Value::String(e));
+                }
+            }
         }
 
         Ok(Value::Object(out))
@@ -797,29 +1090,6 @@ fn actions_for_kind(kind: &str) -> Vec<&'static str> {
         }
         "Switch" | "CheckBox" => vec!["Click", "Toggle"],
         _ => vec!["Click", "LongPress"],
-    }
-}
-
-fn builtin_app_alias(query: &str) -> Option<&'static str> {
-    match query.trim().to_ascii_lowercase().as_str() {
-        "settings" | "设置" => Some("com.apple.Preferences"),
-        "safari" => Some("com.apple.mobilesafari"),
-        "wechat" | "微信" => Some("com.tencent.xin"),
-        "messages" | "sms" | "信息" | "短信" => Some("com.apple.MobileSMS"),
-        "phone" | "电话" => Some("com.apple.mobilephone"),
-        "camera" | "相机" => Some("com.apple.camera"),
-        "photos" | "照片" | "相册" => Some("com.apple.mobileslideshow"),
-        "notes" | "备忘录" => Some("com.apple.mobilenotes"),
-        "clock" | "时钟" => Some("com.apple.mobiletimer"),
-        "calendar" | "日历" => Some("com.apple.mobilecal"),
-        "mail" | "邮件" => Some("com.apple.mobilemail"),
-        "maps" | "地图" => Some("com.apple.Maps"),
-        "app store" | "appstore" => Some("com.apple.AppStore"),
-        "weather" | "天气" => Some("com.apple.weather"),
-        "calculator" | "计算器" => Some("com.apple.calculator"),
-        "files" | "文件" => Some("com.apple.DocumentsApp"),
-        "shortcuts" | "快捷指令" => Some("com.apple.shortcuts"),
-        _ => None,
     }
 }
 

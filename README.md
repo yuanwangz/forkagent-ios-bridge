@@ -8,9 +8,9 @@ Lightweight, stateless stdio JSON-Lines bridge for wireless iOS Remote Pairing /
 - Multi-endpoint ordered probing (e.g. Tailnet IP first, LAN IP fallback).
 - Native iOS CoreDevice capabilities over RSD:
   - Accessibility tree (`remoteAXService` via `ictl-ax` + `ictl-ui` occlusion detection + SpringBoard overlay support).
-  - Screenshots (`screencaptureservice`, 16-bit & 8-bit PNG decoding, aspect-preserving resize, JPEG/PNG output).
+  - Screenshots (HEVC IDR keyframe extraction via active `displayservice` stream + `ffmpeg` crop/scale, with `screencaptureservice` PNG fallback).
   - Touch & hardware input (`universalhidservice`, `indigo` HID, `displayservice` media guard, `pasteboardservice` Unicode paste).
-  - App discovery & launch (`appservice`).
+  - Dynamic app discovery & launch (`installation_proxy` over RSD with hidden-service filtering, `appservice` launch/fallback, zero hardcoded aliases).
   - Single-RTT `act_and_observe` composite call.
 - Stateless process lifecycle: loads `--pairing` into memory on startup, supports `pause_media` and `--media-idle-ms` auto-stop to keep the phone cool while preserving the lightweight RSD tunnel, and preemptively stops the device media stream on `close` / EOF / `SIGINT` / `SIGTERM`.
 

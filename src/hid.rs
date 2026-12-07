@@ -1,165 +1,17 @@
 use std::time::Duration;
 
 use ictl_ui::{Rotation, ScreenSize};
-use idevice::core_device::{
-    CallInfoBlob, DisplayServiceClient, build_liveness, build_screen_audio_offer,
-    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
-    hid::{
-        ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
-        UniversalHidServiceClient,
-    },
+use idevice::core_device::hid::{
+    ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
+    UniversalHidServiceClient,
 };
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::{ReadWrite, RsdService};
 
-const CLIENT_SUPPORTED_FEATURES: u64 = 140;
-/// Minimum screen video bitrate floor (500 Kbps). We only keep the stream alive
-/// as iOS's HID authorization gate while screenshots use screencaptureservice.
-const MIN_HID_GATE_BITRATE: u32 = 500_000;
 const HID_MAX: f64 = 65535.0;
 const KEY_LEFT_SHIFT: u64 = 0xE1;
 const KEY_LEFT_GUI: u64 = 0xE3;
-
-/// Keeps the CoreDevice screen media stream alive over `jktcp` userspace UDP.
-/// Without an active media stream, iOS silently drops all HID events.
-/// Held independently on [`crate::session::BridgeSession`] so any abrupt cancel
-/// during an in-flight request can still invoke [`MediaGuard::stop`].
-pub struct MediaGuard {
-    client: DisplayServiceClient<Box<dyn ReadWrite>>,
-    drain: tokio::task::JoinHandle<()>,
-}
-
-impl MediaGuard {
-    pub async fn start(
-        adapter: &mut AdapterHandle,
-        handshake: &mut RsdHandshake,
-    ) -> Result<Self, String> {
-        let mut client = tokio::time::timeout(
-            Duration::from_secs(10),
-            DisplayServiceClient::connect_rsd(adapter, handshake),
-        )
-        .await
-        .map_err(|_| "displayservice connect timed out".to_string())?
-        .map_err(|e| format!("displayservice connect: {e}"))?;
-
-        let audio_udp = adapter
-            .bind_udp(0)
-            .await
-            .map_err(|e| format!("bind audio udp: {e}"))?;
-        let video_udp = adapter
-            .bind_udp(0)
-            .await
-            .map_err(|e| format!("bind video udp: {e}"))?;
-
-        let receiver_ip = adapter.host_ip().to_string();
-        let sender_ip = adapter.peer_ip().to_string();
-        let audio_port = audio_udp.local_port();
-        let video_port = video_udp.local_port();
-
-        let call_info = CallInfoBlob {
-            call_id: 0,
-            client_version: 1,
-            device_type: "Mac17,7".into(),
-            framework_version: "2205.3.1".into(),
-            os_version: "25F71".into(),
-            device_name: None,
-            audio_device_uid: None,
-        };
-        let session = uuid::Uuid::new_v4();
-
-        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)
-            .map_err(|e| format!("audio offer: {e}"))?;
-        let audio_params = build_start_audio_parameters(
-            &receiver_ip,
-            audio_port,
-            &sender_ip,
-            50000,
-            audio_offer,
-            CLIENT_SUPPORTED_FEATURES,
-            session,
-        );
-
-        let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-        let video_offer =
-            build_screen_video_offer(&video_call_id, &call_info, ssrc, MIN_HID_GATE_BITRATE)
-                .map_err(|e| format!("video offer: {e}"))?;
-        let video_params = build_start_video_parameters(
-            &receiver_ip,
-            video_port,
-            &sender_ip,
-            50001,
-            video_offer,
-            CLIENT_SUPPORTED_FEATURES,
-            1,
-            session,
-        );
-
-        let started = tokio::time::timeout(Duration::from_secs(15), async {
-            client
-                .start_media_stream(audio_params)
-                .await
-                .map_err(|e| format!("start audio stream: {e}"))?;
-            client
-                .start_media_stream(video_params)
-                .await
-                .map_err(|e| format!("start video stream: {e}"))?;
-            Ok::<(), String>(())
-        })
-        .await;
-
-        match started {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let _ = tokio::time::timeout(Duration::from_secs(4), client.stop_media_stream())
-                    .await;
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = tokio::time::timeout(Duration::from_secs(4), client.stop_media_stream())
-                    .await;
-                return Err("start media stream timed out".into());
-            }
-        }
-
-        let drain = tokio::spawn(async move {
-            let mut peer_video_port: Option<u16> = None;
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    r = audio_udp.recv() => {
-                        if r.is_err() {
-                            break;
-                        }
-                    }
-                    r = video_udp.recv() => {
-                        match r {
-                            Ok(dg) => {
-                                peer_video_port = Some(dg.source_port);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    _ = tick.tick() => {
-                        if let Some(dst_port) = peer_video_port {
-                            let pkt = build_liveness(ssrc, "forkagent-ios-bridge", &[]);
-                            let _ = video_udp.send_to(dst_port, pkt).await;
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Self { client, drain })
-    }
-
-    pub async fn stop(mut self) {
-        self.drain.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(4), self.client.stop_media_stream()).await;
-    }
-}
 
 pub struct HidClients {
     touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,

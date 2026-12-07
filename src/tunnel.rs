@@ -222,6 +222,10 @@ async fn connect_one(
     let mut adapter = jktcp::adapter::Adapter::new(stream, our_ip, their_ip);
     let mss = mtu.min(MAX_TUNNEL_MTU).saturating_sub(60).max(536);
     adapter.set_mss(mss);
+    // Widen TCP receive window to 1 MiB so high-RTT WAN/Tailscale links
+    // (100-200ms) aren't throttled by the default 64 KiB window on large
+    // RSD payloads (app lists or PNG fallback screenshots).
+    adapter.set_recv_window(1024 * 1024);
     let mut handle = adapter.to_async_handle();
 
     let rsd_stream = tokio::time::timeout(step_timeout, handle.connect(rsd_port))

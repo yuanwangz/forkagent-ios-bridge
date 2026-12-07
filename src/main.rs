@@ -1,4 +1,6 @@
+mod apps;
 mod hid;
+mod media;
 mod pairing;
 mod screen;
 mod session;
@@ -14,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::media::DEFAULT_VIDEO_BITRATE;
 use crate::pairing::parse_endpoints;
 use crate::session::BridgeSession;
 use crate::tunnel::TunnelConnection;
@@ -70,10 +73,21 @@ fn print_usage() {
     eprintln!(
         "forkagent-ios-bridge {VERSION}\n\n\
         USAGE:\n  \
-          forkagent-ios-bridge --pairing <PATH> --endpoints <HOST:PORT,...> [--udid <UDID>] [--connect-timeout-ms 3000] [--media-idle-ms 20000]\n  \
+          forkagent-ios-bridge --pairing <PATH> --endpoints <HOST:PORT,...> [--udid <UDID>] [--connect-timeout-ms 3000] [--media-idle-ms 20000] [--ffmpeg <PATH>] [--bitrate 1200000]\n  \
           forkagent-ios-bridge pair --host <IP> [--port 49152] [--host-name <NAME>] [--out <PATH>]\n  \
           forkagent-ios-bridge version"
     );
+}
+
+fn find_ffmpeg_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
@@ -152,6 +166,14 @@ async fn run_bridge(args: &[String]) -> Result<(), String> {
     let media_idle_ms: u64 = flag_val(args, "--media-idle-ms")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000);
+    let ffmpeg_path: Option<PathBuf> = flag_val(args, "--ffmpeg")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(find_ffmpeg_in_path);
+    let video_bitrate: u32 = flag_val(args, "--bitrate")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_VIDEO_BITRATE)
+        .clamp(500_000, 6_000_000);
 
     // Load pairing material into memory immediately on startup so the caller can
     // unlink the temporary 0600 pairing file right after `hello`.
@@ -295,7 +317,7 @@ async fn run_bridge(args: &[String]) -> Result<(), String> {
                 match conn_res {
                     None => break,
                     Some(Ok(conn)) => {
-                        session = Some(BridgeSession::new(conn));
+                        session = Some(BridgeSession::new(conn, ffmpeg_path.clone(), video_bitrate));
                     }
                     Some(Err(e)) => {
                         if write_json(
@@ -406,6 +428,22 @@ async fn dispatch_op(sess: &mut BridgeSession, op: &str, req: &Value, id: Value)
                 Ok(data) => json!({ "id": id, "ok": true, "data": data }),
                 Err(e) => {
                     json!({ "id": id, "ok": false, "error": { "code": "SCREENSHOT_FAILED", "message": e } })
+                }
+            }
+        }
+        "list_apps" => {
+            let include_system = req
+                .get("include_system")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let force_refresh = req
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match sess.list_apps(include_system, force_refresh).await {
+                Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                Err(e) => {
+                    json!({ "id": id, "ok": false, "error": { "code": "LIST_APPS_FAILED", "message": e } })
                 }
             }
         }
