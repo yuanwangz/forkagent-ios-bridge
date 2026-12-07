@@ -107,6 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${{ github.repository }}" \
             artifacts/*.tar.gz \
             artifacts/SHA256SUMS.txt \
             --title "${GITHUB_REF_NAME}" \
