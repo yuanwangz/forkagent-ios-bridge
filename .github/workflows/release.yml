@@ -38,11 +38,11 @@ jobs:
             musl: true
           - key: darwin-arm64
             target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             musl: false
           - key: darwin-x86_64
             target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             musl: false
     runs-on: ${{ matrix.os }}
     steps:
