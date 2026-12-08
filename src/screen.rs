@@ -21,6 +21,43 @@ pub struct EncodedShot {
     pub height: u32,
     pub raw_width: u32,
     pub raw_height: u32,
+    pub frame_hash: String,
+}
+
+/// Computes a noise-resistant perceptual hash over the bottom 94% of the screen
+/// (cropping the top 6% status bar so ticking clock/battery changes never look
+/// like UI progress). Downsampling to 16x16 with triangle averaging cancels
+/// HEVC/JPEG quantization jitter while remaining sensitive to real UI changes.
+pub fn perceptual_frame_hash(rgb: &RgbImage) -> String {
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return String::new();
+    }
+    let top = ((h as f64) * 0.06).round() as u32;
+    let top = top.min(h.saturating_sub(1));
+    let crop_h = (h - top).max(1);
+    let cropped = image::imageops::crop_imm(rgb, 0, top, w, crop_h).to_image();
+    let thumb = image::imageops::resize(&cropped, 16, 16, FilterType::Triangle);
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for px in thumb.pixels() {
+        let luma = ((77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32) >> 8) as u8;
+        let bucket = luma >> 4;
+        hash ^= bucket as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("p16:{hash:016x}")
+}
+
+fn perceptual_hash_from_encoded(bytes: &[u8], is_png: bool) -> String {
+    let fmt = if is_png {
+        image::ImageFormat::Png
+    } else {
+        image::ImageFormat::Jpeg
+    };
+    image::load_from_memory_with_format(bytes, fmt)
+        .map(|img| perceptual_frame_hash(&img.to_rgb8()))
+        .unwrap_or_default()
 }
 
 /// Decodes one or more Annex-B HEVC frames (a standalone IDR keyframe or an IDR
@@ -170,6 +207,8 @@ pub async fn decode_hevc_to_shot(
             .ok_or_else(|| "could not parse decoded JPEG dimensions".to_string())?
     };
 
+    let frame_hash = perceptual_hash_from_encoded(img_bytes, want_png);
+
     Ok(EncodedShot {
         base64: B64.encode(img_bytes),
         format: if want_png { "png" } else { "jpeg" },
@@ -177,6 +216,7 @@ pub async fn decode_hevc_to_shot(
         height: out_h,
         raw_width: out_w,
         raw_height: out_h,
+        frame_hash,
     })
 }
 
@@ -437,6 +477,8 @@ pub fn encode_screenshot(
         "jpeg"
     };
 
+    let frame_hash = perceptual_frame_hash(&rgb);
+
     Ok(EncodedShot {
         base64: B64.encode(&out),
         format: fmt,
@@ -444,6 +486,7 @@ pub fn encode_screenshot(
         height: out_h,
         raw_width: raw_w,
         raw_height: raw_h,
+        frame_hash,
     })
 }
 
@@ -587,5 +630,45 @@ mod tests {
         assert!(vf.contains("960"));
         assert_eq!(jpeg_quality_to_qscale(82), 5);
         assert_eq!(jpeg_quality_to_qscale(95), 2);
+    }
+
+    #[test]
+    fn perceptual_hash_ignores_status_bar_and_minor_noise_but_detects_ui_change() {
+        let mut base = RgbImage::from_pixel(320, 640, image::Rgb([120, 120, 120]));
+        for y in 120..300 {
+            for x in 40..280 {
+                base.put_pixel(x, y, image::Rgb([220, 60, 40]));
+            }
+        }
+        let h_base = perceptual_frame_hash(&base);
+        assert!(h_base.starts_with("p16:"));
+
+        // Mutate top 5% status bar only (rows 0..32 of 640) -> hash must match identically.
+        let mut status_bar_changed = base.clone();
+        for y in 0..30 {
+            for x in 0..320 {
+                status_bar_changed.put_pixel(x, y, image::Rgb([255, 255, 0]));
+            }
+        }
+        assert_eq!(perceptual_frame_hash(&status_bar_changed), h_base);
+
+        // Apply slight +/-2 alternating compression-like jitter -> hash must stay stable.
+        let mut noisy = base.clone();
+        for (x, y, px) in noisy.enumerate_pixels_mut() {
+            let delta: i16 = if (x + y) % 2 == 0 { 2 } else { -2 };
+            for c in 0..3 {
+                px[c] = (px[c] as i16 + delta).clamp(0, 255) as u8;
+            }
+        }
+        assert_eq!(perceptual_frame_hash(&noisy), h_base);
+
+        // Real UI change in screen body -> hash must change.
+        let mut ui_changed = base.clone();
+        for y in 400..520 {
+            for x in 60..260 {
+                ui_changed.put_pixel(x, y, image::Rgb([20, 200, 80]));
+            }
+        }
+        assert_ne!(perceptual_frame_hash(&ui_changed), h_base);
     }
 }

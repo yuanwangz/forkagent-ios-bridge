@@ -274,6 +274,9 @@ fn node(kind: &str, e: &Element, (x, y, w, h): Frame) -> Node {
         label: text(&e.label),
         name: text(if e.identifier.is_empty() { &e.label } else { &e.identifier }),
         value: text(if e.value.is_empty() { &e.placeholder } else { &e.value }),
+        selected: e.selected || (e.traits & trait_bit::SELECTED != 0),
+        disabled: !e.enabled || (e.traits & trait_bit::NOT_ENABLED != 0),
+        focused: e.focused,
         frame: Rect { x: whole(x), y: whole(y), w: whole(w), h: whole(h) },
         children: Vec::new(),
     }

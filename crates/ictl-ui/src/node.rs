@@ -88,6 +88,7 @@ impl Source {
             let mut label = String::new();
             let mut name = String::new();
             let mut value = String::new();
+            let (mut selected, mut disabled, mut focused) = (false, false, false);
             let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
             for a in e.attributes().flatten() {
                 let k = a.key.as_ref();
@@ -97,6 +98,9 @@ impl Source {
                     "label" => label = val().trim().to_owned(),
                     "name" => name = val().trim().to_owned(),
                     "value" => value = val().trim().to_owned(),
+                    "selected" => selected = val().trim().eq_ignore_ascii_case("true"),
+                    "enabled" => disabled = val().trim().eq_ignore_ascii_case("false"),
+                    "focused" => focused = val().trim().eq_ignore_ascii_case("true"),
                     "x" => x = val().parse::<f64>().unwrap_or(0.0),
                     "y" => y = val().parse::<f64>().unwrap_or(0.0),
                     "width" => w = val().parse::<f64>().unwrap_or(0.0),
@@ -117,6 +121,9 @@ impl Source {
                 label,
                 name,
                 value,
+                selected,
+                disabled,
+                focused,
                 frame: Rect { x, y, w, h },
                 children: Vec::new(),
             };
@@ -155,6 +162,15 @@ fn write_node(out: &mut String, n: &Node, depth: usize, app_meta: Option<(Option
         }
     }
     let f = n.frame;
+    if n.selected {
+        out.push_str(" selected=\"true\"");
+    }
+    if n.disabled {
+        out.push_str(" enabled=\"false\"");
+    }
+    if n.focused {
+        out.push_str(" focused=\"true\"");
+    }
     let _ = write!(out, " x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", f.x, f.y, f.w, f.h);
     if let Some((pid, bundle)) = app_meta {
         if let Some(pid) = pid {

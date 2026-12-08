@@ -33,13 +33,14 @@ pub mod attr {
     pub const TRAITS: i128 = 77;
 
     /// What a walk asks of each element
-    pub const WALK: [i64; 12] = [
+    pub const WALK: [i64; 13] = [
         CHILDREN as i64,
         NAVIGATION_ORDER as i64,
         FRAME as i64,
         IDENTIFIER as i64,
         ENABLED as i64,
         FOCUSED as i64,
+        SELECTED as i64,
         VISIBLE as i64,
         LABEL as i64,
         PLACEHOLDER as i64,
@@ -67,8 +68,10 @@ pub mod trait_bit {
     pub const BUTTON: u64 = 1;
     pub const LINK: u64 = 1 << 1;
     pub const IMAGE: u64 = 1 << 2;
+    pub const SELECTED: u64 = 1 << 3;
     pub const KEYBOARD_KEY: u64 = 1 << 5;
     pub const STATIC_TEXT: u64 = 1 << 6;
+    pub const NOT_ENABLED: u64 = 1 << 8;
     pub const SEARCH_FIELD: u64 = 1 << 10;
     pub const ADJUSTABLE: u64 = 1 << 12;
     /// Reverse-engineered `remoteAXService` protocol index: header trait bit (kept intentionally as protocol documentation)

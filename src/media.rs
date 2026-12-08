@@ -36,8 +36,8 @@ const MAX_REORDER_BUFFER: usize = 128;
 const STARTUP_KEY_HOLD_PACKETS: usize = 8;
 const STARTUP_KEY_HOLD_WINDOW: Duration = Duration::from_millis(150);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_STORED_DELTAS: usize = 16;
-const MAX_STORED_DELTA_BYTES: usize = 512 * 1024;
+const MAX_STORED_DELTAS: usize = 48;
+const MAX_STORED_DELTA_BYTES: usize = 2 * 1024 * 1024;
 const HEVC_NAL_HEADER_LEN: usize = 2;
 const NAL_TYPE_AP: u8 = 48;
 const NAL_TYPE_FU: u8 = 49;
@@ -66,6 +66,7 @@ struct FrameStore {
     chain_broken: bool,
     key_seq: u64,
     last_key_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
 }
 
 impl FrameStore {
@@ -77,6 +78,7 @@ impl FrameStore {
             self.chain_broken = false;
             self.key_seq = self.key_seq.saturating_add(1);
             self.last_key_at = Some(now);
+            self.last_frame_at = Some(now);
             return (Some(self.key_seq), false);
         }
         if self.keyframe.is_none() || self.chain_broken {
@@ -90,6 +92,7 @@ impl FrameStore {
         }
         self.delta_bytes += len;
         self.deltas.push(frame.data);
+        self.last_frame_at = Some(now);
         (None, false)
     }
 
@@ -128,38 +131,124 @@ impl ScreenFeed {
         let _ = self.keyframe_tx.send(());
     }
 
-    /// Requests a fresh IDR keyframe from the phone and returns it as soon as it arrives.
+    /// Requests a fresh frame from the phone's active HEVC stream.
     ///
-    /// - If a fresh keyframe arrived within the last 60 ms, returns it immediately.
-    /// - If the stream already has a prior GOP, waits up to 1000 ms for a fresh IDR; on
-    ///   timeout (e.g., static screen or transient packet loss), falls back to the latest
-    ///   buffered GOP so screenshots never stall.
-    /// - On cold start (no frame yet), waits up to 3500 ms with periodic PLI/FIR nudges.
-    pub async fn grab_snapshot(&self) -> Result<FrameSnapshot, String> {
-        let (before_key_seq, has_prior, very_fresh) = {
+    /// - When `min_captured_after` is `Some(after)` (post-action freshness barrier):
+    ///   1. If an intact GOP already received a keyframe or delta at/after `after`
+    ///      (normal case after `settle_ms` when the UI changed), returns it immediately
+    ///      (0 ms extra wait; ffmpeg decodes to the latest frame).
+    ///   2. Otherwise requests a fresh IDR and waits (600 ms when GOP is intact, 1200 ms
+    ///      when `chain_broken` to recover over WAN/Tailscale, 3500 ms on cold start).
+    ///   3. If the GOP is intact (`!chain_broken`) and no new pixels arrived over the
+    ///      entire settle + PLI window, the screen is genuinely static: returns the intact
+    ///      HEVC GOP instead of falling back to a 2-4 MB `screencaptureservice` PNG over WAN.
+    ///   4. Only returns an error (triggering PNG fallback) if `chain_broken` failed to
+    ///      recover an IDR or cold start never received a first keyframe.
+    /// - When `min_captured_after` is `None`:
+    ///   if a fresh keyframe arrived within 60 ms, returns it immediately; if an intact
+    ///   prior GOP exists, waits up to 250 ms for a fresh IDR before decoding the live GOP;
+    ///   on cold start waits up to 3500 ms with periodic PLI/FIR nudges.
+    pub async fn grab_snapshot(
+        &self,
+        min_captured_after: Option<Instant>,
+    ) -> Result<FrameSnapshot, String> {
+        let (before_key_seq, has_prior, was_broken, immediate) = {
             let g = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            let fresh = g
-                .last_key_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(60));
-            (g.key_seq, g.keyframe.is_some(), fresh)
+            let snap = match min_captured_after {
+                Some(after) => {
+                    if g.last_key_at.is_some_and(|t| t >= after) {
+                        g.keyframe_only()
+                    } else if !g.chain_broken && g.last_frame_at.is_some_and(|t| t >= after) {
+                        g.snapshot()
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    if g.last_key_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(60))
+                    {
+                        g.keyframe_only()
+                    } else {
+                        None
+                    }
+                }
+            };
+            (g.key_seq, g.keyframe.is_some(), g.chain_broken, snap)
         };
 
-        if very_fresh
-            && let Some(snap) = self
-                .store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .keyframe_only()
-        {
+        if let Some(snap) = immediate {
             return Ok(snap);
         }
 
         self.request_keyframe();
         let mut rx = self.key_seq_rx.clone();
 
+        if let Some(after) = min_captured_after {
+            let budget = if !has_prior {
+                Duration::from_millis(3500)
+            } else if was_broken {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_millis(600)
+            };
+            let nudge = if !has_prior {
+                Duration::from_millis(700)
+            } else {
+                Duration::from_millis(300)
+            };
+            let deadline = tokio::time::Instant::now() + budget;
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = nudge.min(deadline - now);
+                match tokio::time::timeout(step, rx.wait_for(|&seq| seq > before_key_seq)).await {
+                    Ok(Ok(_)) => {
+                        let g = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.last_key_at.is_some_and(|t| t >= after)
+                            && let Some(snap) = g.keyframe_only()
+                        {
+                            return Ok(snap);
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        return Err(
+                            "HEVC media receiver closed while awaiting post-action frame".into(),
+                        );
+                    }
+                    Err(_) => {
+                        let g = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                        if !g.chain_broken
+                            && g.last_frame_at.is_some_and(|t| t >= after)
+                            && let Some(snap) = g.snapshot()
+                        {
+                            return Ok(snap);
+                        }
+                        drop(g);
+                        self.request_keyframe();
+                    }
+                }
+            }
+            let g = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            if !g.chain_broken
+                && let Some(snap) = g.snapshot()
+            {
+                // Intact GOP with zero new deltas over settle + PLI window => screen truly static;
+                // stay on HEVC instead of downloading a 2-4 MB PNG over Tailscale/WAN.
+                return Ok(snap);
+            }
+            return Err("stale HEVC frame after action (stream broken or cold start)".into());
+        }
+
         if has_prior {
+            let wait_ms = {
+                let g = self.store.lock().unwrap_or_else(|p| p.into_inner());
+                if g.chain_broken { 800 } else { 250 }
+            };
             let waited = tokio::time::timeout(
-                Duration::from_millis(1000),
+                Duration::from_millis(wait_ms),
                 rx.wait_for(|&seq| seq > before_key_seq),
             )
             .await;

@@ -278,7 +278,7 @@ impl BridgeSession {
                 .await
                 .map_err(|e| format!("frontmost_app: {e}"))?;
             let (els, cutoff) = ax
-                .walk_report(app, 400, Duration::from_secs(3), 0)
+                .walk_report(app, 320, Duration::from_millis(4500), 0)
                 .await
                 .map_err(|e| format!("ax walk: {e}"))?;
 
@@ -398,13 +398,14 @@ impl BridgeSession {
             };
             let role = normalize_role(&e.kind);
             let actions = actions_for_kind(&e.kind);
+            let states = states_for_element(e);
 
             elements.push(json!({
                 "ref": format!("e{idx}"),
                 "role": role,
                 "name": name,
                 "value": value,
-                "states": [],
+                "states": states,
                 "actions": actions,
                 "bounds": bounds,
             }));
@@ -416,6 +417,11 @@ impl BridgeSession {
             "portrait"
         };
 
+        let mut context: Vec<&'static str> = Vec::new();
+        if tree.loading {
+            context.push("loading");
+        }
+
         Ok(json!({
             "app": app_label,
             "window": app_label,
@@ -423,7 +429,9 @@ impl BridgeSession {
             "width": screen.width.round() as u32,
             "height": screen.height.round() as u32,
             "orientation": orientation,
+            "loading": tree.loading,
             "incomplete": cutoff.is_some() || tree.incomplete,
+            "context": context,
             "elements": elements,
         }))
     }
@@ -434,11 +442,22 @@ impl BridgeSession {
         format: &str,
         quality: u8,
     ) -> Result<Value, String> {
+        self.screenshot_with_freshness(max_px, format, quality, None)
+            .await
+    }
+
+    async fn screenshot_with_freshness(
+        &mut self,
+        max_px: u32,
+        format: &str,
+        quality: u8,
+        min_captured_after: Option<Instant>,
+    ) -> Result<Value, String> {
         let mut hevc_err: Option<String> = None;
 
         if let Some(ffmpeg) = self.ffmpeg_path.clone() {
             match self
-                .screenshot_via_hevc(&ffmpeg, max_px, format, quality)
+                .screenshot_via_hevc(&ffmpeg, max_px, format, quality, min_captured_after)
                 .await
             {
                 Ok(v) => return Ok(v),
@@ -469,6 +488,7 @@ impl BridgeSession {
         max_px: u32,
         format: &str,
         quality: u8,
+        min_captured_after: Option<Instant>,
     ) -> Result<Value, String> {
         self.ensure_media().await?;
         let feed = self
@@ -476,7 +496,7 @@ impl BridgeSession {
             .as_ref()
             .ok_or_else(|| "media stream unavailable".to_string())?
             .feed();
-        let snap = feed.grab_snapshot().await?;
+        let snap = feed.grab_snapshot(min_captured_after).await?;
         let logical = Some((self.screen.width, self.screen.height));
         let shot = decode_hevc_to_shot(ffmpeg, &snap.frames, logical, max_px, format, quality)
             .await?;
@@ -492,6 +512,7 @@ impl BridgeSession {
             "raw_height": shot.raw_height,
             "logical_width": self.screen.width.round() as u32,
             "logical_height": self.screen.height.round() as u32,
+            "frame_hash": shot.frame_hash,
             "source": "hevc",
         }))
     }
@@ -578,6 +599,7 @@ impl BridgeSession {
             "raw_height": shot.raw_height,
             "logical_width": self.screen.width.round() as u32,
             "logical_height": self.screen.height.round() as u32,
+            "frame_hash": shot.frame_hash,
             "source": "png_fallback",
         }))
     }
@@ -822,7 +844,12 @@ impl BridgeSession {
         ))
     }
 
-    pub async fn type_text(&mut self, text: &str, point: Option<(f64, f64)>) -> Result<(), String> {
+    pub async fn type_text(
+        &mut self,
+        text: &str,
+        point: Option<(f64, f64)>,
+        clear_first: bool,
+    ) -> Result<(), String> {
         let screen = self.screen;
         let rotation = self.rotation;
 
@@ -831,6 +858,15 @@ impl BridgeSession {
             hid.tap(x, y, screen, rotation).await?;
             self.last_media_at = Some(tokio::time::Instant::now());
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        if clear_first {
+            let hid = self.ensure_hid().await?;
+            let _ = hid.press_key("cmd+a").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = hid.press_key("backspace").await;
+            self.last_media_at = Some(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
         if can_type_ascii(text) {
@@ -927,6 +963,10 @@ impl BridgeSession {
             }
             "type" => {
                 let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let clear_first = req
+                    .get("clear_first")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let point = match (
                     req.get("x").and_then(|v| v.as_f64()),
                     req.get("y").and_then(|v| v.as_f64()),
@@ -934,7 +974,7 @@ impl BridgeSession {
                     (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 };
-                self.type_text(text, point).await?;
+                self.type_text(text, point, clear_first).await?;
                 Ok(json!({ "ok": true }))
             }
             "key" => {
@@ -978,6 +1018,10 @@ impl BridgeSession {
             .get("max_px")
             .and_then(|v| v.as_u64())
             .unwrap_or(960) as u32;
+        let fresh_shot = req
+            .get("fresh_shot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
 
         let action_res = match self.execute_action(action_req).await {
             Ok(v) => v,
@@ -987,6 +1031,7 @@ impl BridgeSession {
                 }));
             }
         };
+        let action_done_at = Instant::now();
 
         if settle_ms > 0 {
             tokio::time::sleep(Duration::from_millis(settle_ms)).await;
@@ -1017,7 +1062,11 @@ impl BridgeSession {
             }
         }
         if want_shot {
-            match self.screenshot(max_px, "jpeg", 82).await {
+            let freshness = if fresh_shot { Some(action_done_at) } else { None };
+            match self
+                .screenshot_with_freshness(max_px, "jpeg", 82, freshness)
+                .await
+            {
                 Ok(shot) => {
                     out.insert("screenshot".into(), shot);
                 }
@@ -1083,12 +1132,34 @@ fn normalize_role(kind: &str) -> String {
     }
 }
 
+fn states_for_element(e: &ictl_ui::Element) -> Vec<&'static str> {
+    let mut states = Vec::new();
+    if e.selected {
+        states.push("selected");
+    }
+    if e.disabled {
+        states.push("disabled");
+    }
+    if e.focused {
+        states.push("focused");
+    }
+    if matches!(e.kind.as_str(), "Switch" | "CheckBox") {
+        let v = e.value.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+            states.push("checked");
+        }
+    }
+    states
+}
+
 fn actions_for_kind(kind: &str) -> Vec<&'static str> {
     match kind {
         "TextField" | "SecureTextField" | "SearchField" | "TextView" => {
-            vec!["Click", "SetValue", "LongPress"]
+            vec!["Click", "SetValue"]
         }
         "Switch" | "CheckBox" => vec!["Click", "Toggle"],
+        "StaticText" | "NavigationBar" | "StatusBar" | "ActivityIndicator"
+        | "ProgressIndicator" | "PageIndicator" => vec!["Click"],
         _ => vec!["Click", "LongPress"],
     }
 }
@@ -1130,5 +1201,28 @@ mod tests {
         assert_eq!(default_screen_for_product(Some("iPhone17,2")), (440.0, 956.0, 3.0));
         assert_eq!(default_screen_for_product(Some("iPad14,3")), (820.0, 1180.0, 2.0));
         assert_eq!(default_screen_for_product(None), (393.0, 852.0, 3.0));
+    }
+
+    #[test]
+    fn actions_drop_long_press_for_static_text_and_fields() {
+        assert_eq!(actions_for_kind("StaticText"), vec!["Click"]);
+        assert_eq!(actions_for_kind("TextField"), vec!["Click", "SetValue"]);
+        assert_eq!(actions_for_kind("Switch"), vec!["Click", "Toggle"]);
+        assert_eq!(actions_for_kind("Button"), vec!["Click", "LongPress"]);
+    }
+
+    #[test]
+    fn states_propagate_selected_disabled_focused_and_checked() {
+        let mut sel = ictl_ui::Element::default();
+        sel.kind = "Cell".into();
+        sel.selected = true;
+        sel.focused = true;
+        assert_eq!(states_for_element(&sel), vec!["selected", "focused"]);
+
+        let mut sw = ictl_ui::Element::default();
+        sw.kind = "Switch".into();
+        sw.value = "1".into();
+        sw.disabled = true;
+        assert_eq!(states_for_element(&sw), vec!["disabled", "checked"]);
     }
 }

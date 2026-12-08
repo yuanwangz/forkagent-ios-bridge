@@ -53,6 +53,9 @@ pub struct Node {
     pub label: String,
     pub name: String,
     pub value: String,
+    pub selected: bool,
+    pub disabled: bool,
+    pub focused: bool,
     /// 元素树坐标：小组件里的相对小组件，iPad 横屏时 SpringBoard 的是竖屏坐标
     pub frame: Rect,
     pub children: Vec<Node>,
@@ -113,6 +116,9 @@ pub struct Element {
     pub label: String,
     pub name: String,
     pub value: String,
+    pub selected: bool,
+    pub disabled: bool,
+    pub focused: bool,
     pub center: (i64, i64),
     pub size: (i64, i64),
     /// 在屏幕内的部分（屏幕坐标）
