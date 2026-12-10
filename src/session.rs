@@ -271,39 +271,47 @@ impl BridgeSession {
             self.springboard_pid
         };
 
+        let viewport = (self.screen.width > 100.0 && self.screen.height > 100.0)
+            .then_some((self.screen.width, self.screen.height));
         let ax_res = async {
+            let t0 = Instant::now();
             let ax = self.ensure_ax().await?;
             let app = ax
                 .frontmost_app_within(Duration::from_secs(3))
                 .await
                 .map_err(|e| format!("frontmost_app: {e}"))?;
+            let frontmost_ms = t0.elapsed().as_millis() as u64;
+            let t_walk = Instant::now();
             let (els, cutoff) = ax
-                .walk_report(app, 320, Duration::from_millis(4500), 0)
+                .walk_report_in_viewport(app, 220, Duration::from_millis(3500), 0, viewport)
                 .await
                 .map_err(|e| format!("ax walk: {e}"))?;
+            let walk_ms = t_walk.elapsed().as_millis() as u64;
 
             let mut overlays = Vec::new();
+            let t_ov = Instant::now();
             if include_overlays
                 && let Some(spid) = sb_pid
                 && spid != app.pid
-                && let Ok(sb_ref) = ax.app_object_within(spid, Duration::from_millis(1500)).await
+                && let Ok(sb_ref) = ax.app_object_within(spid, Duration::from_millis(800)).await
                 && sb_ref.pid == spid
                 && let Ok((ov, _)) = ax
-                    .walk_report(
+                    .walk_children_report(
                         sb_ref,
-                        80,
-                        Duration::from_millis(1500),
+                        24,
+                        Duration::from_millis(500),
                         ictl_ax::tree::trait_bit::STATUS_BAR,
                     )
                     .await
             {
                 overlays = ov;
             }
-            Ok::<_, String>((app, els, cutoff, overlays))
+            let overlay_ms = t_ov.elapsed().as_millis() as u64;
+            Ok::<_, String>((app, els, cutoff, overlays, frontmost_ms, walk_ms, overlay_ms))
         }
         .await;
 
-        let (app, els, cutoff, overlays) = match ax_res {
+        let (app, els, cutoff, overlays, frontmost_ms, walk_ms, overlay_ms) = match ax_res {
             Ok(v) => v,
             Err(e) => {
                 // Drop stale/hung AX session so future snapshots reconnect cleanly.
@@ -433,6 +441,13 @@ impl BridgeSession {
             "incomplete": cutoff.is_some() || tree.incomplete,
             "context": context,
             "elements": elements,
+            "timing_ms": {
+                "frontmost": frontmost_ms,
+                "app_walk": walk_ms,
+                "overlay_walk": overlay_ms,
+                "raw_nodes": els.len(),
+                "overlay_nodes": overlays.len(),
+            },
         }))
     }
 
@@ -1040,9 +1055,13 @@ impl BridgeSession {
         let mut out = serde_json::Map::new();
         out.insert("action".into(), action_res);
 
+        let include_overlays = req
+            .get("overlays")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let mut want_shot = need_shot;
         if need_tree {
-            match self.snapshot(true).await {
+            match self.snapshot(include_overlays).await {
                 Ok(snap) => {
                     let empty = snap
                         .get("elements")

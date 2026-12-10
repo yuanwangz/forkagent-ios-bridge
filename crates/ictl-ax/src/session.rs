@@ -726,7 +726,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         budget: Duration,
         prune: u64,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
-        self.walk_report_attrs(root, limit, budget, prune, &attr::WALK).await
+        self.walk_report_attrs(root, limit, budget, prune, &attr::WALK, None).await
+    }
+
+    /// Same as [`Self::walk_report`], plus prunes subtrees whose positive non-zero `frame` lies completely
+    /// outside `viewport` (`(width, height)` in screen points, with a 20 pt margin), skipping off-screen
+    /// list cells before fetching their descendants over the wire.
+    pub async fn walk_report_in_viewport(
+        &self,
+        root: ObjectRef,
+        limit: usize,
+        budget: Duration,
+        prune: u64,
+        viewport: Option<(f64, f64)>,
+    ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
+        self.walk_report_attrs(root, limit, budget, prune, &attr::WALK, viewport).await
     }
 
     async fn walk_report_attrs(
@@ -736,6 +750,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         budget: Duration,
         prune: u64,
         walk_attrs: &[i64],
+        viewport: Option<(f64, f64)>,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
         if self.is_closed() {
             return Err(AxError::Closed);
@@ -898,7 +913,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         return pending.is_empty();
                     }
                     let (e, kids) = tree::element(Some(o), &r.result, None, depth);
-                    let pruned = depth > 0 && e.traits & prune != 0;
+                    let offscreen = depth > 0
+                        && e.traits & tree::trait_bit::REMOTE_HOST == 0
+                        && matches!(
+                            (viewport, e.frame),
+                            (Some((sw, sh)), Some((x, y, w, h)))
+                                if sw > 100.0 && sh > 100.0 && w > 1.0 && h > 1.0
+                                    && (x + w <= -20.0 || x >= sw + 20.0 || y + h <= -20.0 || y >= sh + 20.0)
+                        );
+                    let pruned = (depth > 0 && e.traits & prune != 0) || offscreen;
                     if !pruned {
                         if depth >= 40 {
                             if !kids.is_empty() {
@@ -1069,7 +1092,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         budget: Duration,
         prune: u64,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
-        let (mut els, cutoff) = self.walk_report_attrs(root, limit + 1, budget, prune, &attr::OVERLAY).await?;
+        let (mut els, cutoff) = self.walk_report_attrs(root, limit + 1, budget, prune, &attr::OVERLAY, None).await?;
         if !els.is_empty() {
             els.remove(0);
         }
@@ -1278,6 +1301,38 @@ mod tests {
         assert_eq!(kids[0].parent, None);
         assert_eq!(kids[1].parent, Some(0));
         assert!(seen_attrs.lock().unwrap().iter().all(|&n| n == attr::OVERLAY.len()));
+    }
+
+    #[tokio::test]
+    async fn viewport_pruning_skips_offscreen_subtrees_but_keeps_onscreen_and_zero_frames() {
+        let obj = |id, is_app| ObjectRef { pid: 42, id, is_app };
+        let visited: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let visited_phone = visited.clone();
+        // root(1) -> [onscreen(2), offscreen_cell(3), zero_wrapper(4)]
+        // 2 -> [child_ok(5)], 3 -> [offscreen_child(6)], 4 -> [wrapped_ok(7)]
+        let s = tree_phone(move |o, _| {
+            visited_phone.lock().unwrap().push(o.id);
+            match o.id {
+                1 => vec![archive::encode_attr_response_with_frame(o, 0, Some("root"), &[obj(2, false), obj(3, false), obj(4, false)], Some((0.0, 0.0, 393.0, 852.0)))],
+                2 => vec![archive::encode_attr_response_with_frame(o, 0, Some("onscreen"), &[obj(5, false)], Some((10.0, 100.0, 370.0, 80.0)))],
+                3 => vec![archive::encode_attr_response_with_frame(o, 0, Some("offscreen_cell"), &[obj(6, false)], Some((10.0, 1200.0, 370.0, 120.0)))],
+                4 => vec![archive::encode_attr_response_with_frame(o, 0, Some("zero_wrapper"), &[obj(7, false)], Some((0.0, 0.0, 0.0, 0.0)))],
+                5 => vec![archive::encode_attr_response_with_frame(o, 0, Some("child_ok"), &[], Some((20.0, 110.0, 100.0, 40.0)))],
+                6 => vec![archive::encode_attr_response_with_frame(o, 0, Some("offscreen_child"), &[], Some((20.0, 1210.0, 100.0, 40.0)))],
+                7 => vec![archive::encode_attr_response_with_frame(o, 0, Some("wrapped_ok"), &[], Some((20.0, 300.0, 100.0, 40.0)))],
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+
+        let (els, cutoff) = s
+            .walk_report_in_viewport(obj(1, true), 100, Duration::from_secs(2), 0, Some((393.0, 852.0)))
+            .await
+            .unwrap();
+        assert_eq!(cutoff, None);
+        let labels: Vec<&str> = els.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["root", "onscreen", "child_ok", "offscreen_cell", "zero_wrapper", "wrapped_ok"]);
+        assert!(!visited.lock().unwrap().contains(&6), "off-screen child must never be requested over the wire");
     }
 
     #[tokio::test]

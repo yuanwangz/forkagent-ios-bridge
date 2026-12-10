@@ -421,6 +421,17 @@ pub(crate) fn encode_attr_response(
     label: Option<&str>,
     children: &[ObjectRef],
 ) -> Vec<u8> {
+    encode_attr_response_with_frame(object, error, label, children, None)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_attr_response_with_frame(
+    object: ObjectRef,
+    error: i64,
+    label: Option<&str>,
+    children: &[ObjectRef],
+    frame: Option<(f64, f64, f64, f64)>,
+) -> Vec<u8> {
     let mut w = Writer::new();
     let root = w.add(Value::Boolean(false));
 
@@ -444,6 +455,16 @@ pub(crate) fn encode_attr_response(
         if let Some(l) = label {
             keys.push(Value::Uid(w.add(Value::Integer((crate::tree::attr::LABEL as i64).into()))));
             vals.push(Value::Uid(w.add(Value::String(l.into()))));
+        }
+        if let Some((x, y, fw, fh)) = frame {
+            let rect_str = w.add(Value::String(format!("{{{{{x}, {y}}}, {{{fw}, {fh}}}}}")));
+            let val_class = w.class("NSValue");
+            let mut val = Dictionary::new();
+            val.insert("$class".into(), Value::Uid(val_class));
+            val.insert("NS.rectval".into(), Value::Uid(rect_str));
+            let val_uid = w.add(Value::Dictionary(val));
+            keys.push(Value::Uid(w.add(Value::Integer((crate::tree::attr::FRAME as i64).into()))));
+            vals.push(Value::Uid(val_uid));
         }
         if !children.is_empty() {
             let kids: Vec<Value> = children.iter().map(|c| Value::Uid(encode_obj(&mut w, *c))).collect();
