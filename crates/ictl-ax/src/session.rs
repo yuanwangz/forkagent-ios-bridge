@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use plist::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::archive::{self, Obj, ObjectRef, Param};
 use crate::dtx::{self, Frame};
@@ -196,8 +196,15 @@ pub struct PushedAt {
     pub at: Instant,
 }
 
-/// Where answers go while requests are out (one caller at a time, [`Session::requests`])
-type Waiter = Arc<Mutex<Option<mpsc::UnboundedSender<Response>>>>;
+/// What the one caller at a time ([`Session::requests`]) waits for: the translator's responses to its requests, or
+/// the DTX reply to one message of ours that asked for it (the farewell, [`Session::close_within`])
+enum Waiting {
+    Responses(mpsc::UnboundedSender<Response>),
+    Reply(u32, oneshot::Sender<()>),
+}
+
+/// Where answers go while requests are out
+type Waiter = Arc<Mutex<Option<Waiting>>>;
 /// Attribute requests sent at once in a walk: answers carry the element they are for, so they need no waiting one by
 /// one (a walk of 57 elements took 2.5 s one at a time over USB)
 const BATCH: usize = 64;
@@ -214,6 +221,9 @@ pub struct Session<S> {
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
     abandoned: AtomicBool,
+    /// A write did not finish (cancelled, or failed): part of a message may be on the stream, so nothing more is
+    /// written on it, not even the farewell. Stays set once set
+    write_torn: Arc<AtomicBool>,
     /// Request types that previously timed out after being written onto the wire: a subsequent request of the same type
     /// cannot safely distinguish a late reply (especially an error or unkeyed reply), so reusing the session for that
     /// type abandons it and forces a clean reconnect.
@@ -230,10 +240,13 @@ impl<S> Drop for Session<S> {
 }
 
 /// One request on the stream: unless [`InFlight::done`] is called, dropping it (the request was cancelled, or failed
-/// writing) abandons the session ([`Session::is_closed`]) and stops its reader, which would otherwise go on answering
-/// the phone on a stream that may hold half a message; the answer channel is let go either way
+/// writing) abandons the session ([`Session::is_closed`]). When a write was torn its reader stops too, as it would
+/// otherwise go on answering the phone on a stream that may hold half a message; a request written whole leaves the
+/// stream sound, so the reader goes on (late answers find nobody waiting) and the farewell can still be acknowledged.
+/// The answer channel is let go either way
 struct InFlight<'a> {
     abandoned: &'a AtomicBool,
+    write_torn: &'a AtomicBool,
     waiter: &'a Waiter,
     reader: &'a tokio::task::JoinHandle<()>,
     done: bool,
@@ -249,7 +262,9 @@ impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.done {
             self.abandoned.store(true, Ordering::SeqCst);
-            self.reader.abort();
+            if self.write_torn.load(Ordering::SeqCst) {
+                self.reader.abort();
+            }
         }
         self.waiter.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
@@ -302,6 +317,22 @@ fn build_timeout_detail(
 async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<()> {
     w.write_all(bytes).await?;
     w.flush().await?;
+    Ok(())
+}
+
+/// [`send`] on a session's stream: a write that does not finish (cancelled, or failed) sets `torn`
+async fn send_whole<W: AsyncWrite + Unpin>(w: &mut W, torn: &AtomicBool, bytes: &[u8]) -> Result<()> {
+    struct Unfinished<'a>(Option<&'a AtomicBool>);
+    impl Drop for Unfinished<'_> {
+        fn drop(&mut self) {
+            if let Some(torn) = self.0 {
+                torn.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let mut unfinished = Unfinished(Some(torn));
+    send(w, bytes).await?;
+    unfinished.0 = None;
     Ok(())
 }
 
@@ -411,11 +442,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
+        let write_torn = Arc::new(AtomicBool::new(false));
         let (push_tx, pushes) = watch::channel(None);
         let (closed_tx, closed) = watch::channel(false);
         let reader = tokio::spawn(read_loop(
             reader,
             writer.clone(),
+            write_torn.clone(),
             waiter.clone(),
             push_tx,
             closed_tx,
@@ -430,6 +463,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             opened_at,
             last_frame_nanos,
             abandoned: AtomicBool::new(false),
+            write_torn,
             stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
             next_id: AtomicU32::new(4),
@@ -438,9 +472,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     }
 }
 
+// the session's shared state, handed over one by one
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
+    write_torn: Arc<AtomicBool>,
     waiter: Waiter,
     pushes: watch::Sender<Option<Arc<PushedAt>>>,
     closed: watch::Sender<bool>,
@@ -456,15 +493,33 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         };
         record_frame(opened_at, &last_frame_nanos);
+        // half a message on the stream: nothing more is answered on it
+        if write_torn.load(Ordering::SeqCst) {
+            break;
+        }
         let sel = f.selector();
         // a reply that can't be written in time: the link stopped, the session is done
         if let Some(b) = answer(&f, sel.as_deref())
             && !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *writer.lock().await, &b).await }).await,
+                tokio::time::timeout(WRITE_TIMEOUT, async {
+                    send_whole(&mut *writer.lock().await, &write_torn, &b).await
+                })
+                .await,
                 Ok(Ok(()))
             )
         {
             break;
+        }
+        // The reply to a message of ours that asked for one (after the handshake, only the farewell does). The phone's
+        // own invocations are on even conversations, so one numbered like ours is not taken for it
+        if f.msg_type != dtx::MSG_INVOCATION && f.conversation % 2 == 1 {
+            let mut w = waiter.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(&*w, Some(Waiting::Reply(id, _)) if *id == f.identifier)
+                && let Some(Waiting::Reply(_, acked)) = w.take()
+            {
+                let _ = acked.send(());
+            }
+            continue;
         }
         if sel.as_deref() != Some("processDataFromRemoteDevice:") {
             continue;
@@ -489,7 +544,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         if r.notification != 0 || r.request_type == request::TREE_DUMP {
             continue;
         }
-        if let Some(w) = waiter.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(Waiting::Responses(w)) = waiter.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
             let _ = w.send(r);
         }
     }
@@ -515,8 +570,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// that closed in between would otherwise leave the request waiting out its timeout)
     fn start(&self) -> Result<(mpsc::UnboundedReceiver<Response>, InFlight<'_>)> {
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.waiter.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-        let flight = InFlight { abandoned: &self.abandoned, waiter: &self.waiter, reader: &self.reader, done: false };
+        *self.waiter.lock().unwrap_or_else(|p| p.into_inner()) = Some(Waiting::Responses(tx));
+        let flight = InFlight {
+            abandoned: &self.abandoned,
+            write_torn: &self.write_torn,
+            waiter: &self.waiter,
+            reader: &self.reader,
+            done: false,
+        };
         if self.is_closed() {
             flight.done();
             return Err(AxError::Closed);
@@ -528,9 +589,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         *self.closed.borrow() || self.abandoned.load(Ordering::SeqCst)
     }
 
+    /// Nothing was left half written: the reader goes on, so the farewell can still be acknowledged
     fn abandon(&self) {
         self.abandoned.store(true, Ordering::SeqCst);
-        self.reader.abort();
+    }
+
+    /// Writes whole messages onto the stream ([`send_whole`])
+    async fn write(&self, bytes: &[u8]) -> Result<()> {
+        send_whole(&mut *self.writer.lock().await, &self.write_torn, bytes).await
     }
 
     fn timeout_detail(
@@ -629,9 +695,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
             let write_deadline = per_write.min(deadline);
             let write_budget = write_deadline.saturating_duration_since(started_tokio);
-            match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &msg).await })
-                .await
-            {
+            match tokio::time::timeout_at(write_deadline, self.write(&msg)).await {
                 Ok(r) => r?,
                 Err(_) => {
                     return Err(write_stalled(self.timeout_detail(op, TimeoutPhase::Write, started, write_budget, 0)));
@@ -832,11 +896,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             let per_write_deadline = now + write_wait;
                             let write_deadline = per_write_deadline.min(deadline);
                             let write_budget = write_deadline.saturating_duration_since(now);
-                            match tokio::time::timeout_at(write_deadline, async {
-                                send(&mut *self.writer.lock().await, &write_buf).await
-                            })
-                            .await
-                            {
+                            match tokio::time::timeout_at(write_deadline, self.write(&write_buf)).await {
                                 Ok(r) => r?,
                                 Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
                                     cutoff.get_or_insert(WalkCutoff::Timeout);
@@ -978,11 +1038,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     let per_write_deadline = now + write_wait;
                     let write_deadline = per_write_deadline.min(deadline);
                     let write_budget = write_deadline.saturating_duration_since(now);
-                    let wrote = match tokio::time::timeout_at(write_deadline, async {
-                        send(&mut *self.writer.lock().await, &write_buf).await
-                    })
-                    .await
-                    {
+                    let wrote = match tokio::time::timeout_at(write_deadline, self.write(&write_buf)).await {
                         Ok(r) => {
                             r?;
                             true
@@ -1102,27 +1158,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok((els, cutoff))
     }
 
-    /// Tells the phone this client no longer needs accessibility (it then closes the connection)
+    /// Tells the phone this client no longer needs accessibility (it then closes the connection), waiting up to 1 s
+    /// for it to acknowledge
     pub async fn close(&self) {
         self.close_within(Duration::from_secs(1)).await;
     }
 
-    /// Like [`Self::close`], clamping the final notification write to `budget` so callers operating under an absolute
-    /// deadline never stall for a full second when tearing down a slow session.
+    /// Like [`Self::close`], within `budget` (at most 1 s; zero writes nothing and does not wait). The farewell asks
+    /// for a reply and is waited for: a write only hands the bytes to the tunnel, which may be torn down right after
+    /// without ever resending them, and a phone that never hears it keeps serving accessibility (SpringBoard busy,
+    /// the home screen sluggish). It goes out after an abandoned wait too (the stream is sound), but not after a
+    /// torn write (half a message may be on the stream). When the reader has already stopped it is written without
+    /// waiting, as nothing would hear the acknowledgement
     pub async fn close_within(&self, budget: Duration) {
-        // half a request may be on the stream: nothing more is written, the connection just goes
-        if self.abandoned.load(Ordering::SeqCst) || budget.is_zero() {
-            self.reader.abort();
-            return;
+        let deadline = tokio::time::Instant::now() + budget.min(Duration::from_secs(1));
+        if !budget.is_zero()
+            && !self.write_torn.load(Ordering::SeqCst)
+            && let Ok(_one) = tokio::time::timeout_at(deadline, self.requests.lock()).await
+        {
+            let no = archive::encode_scalar(Value::Boolean(false));
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], true);
+            let (tx, acked) = oneshot::channel();
+            *self.waiter.lock().unwrap_or_else(|p| p.into_inner()) = Some(Waiting::Reply(id, tx));
+            // registered first, then checked: a reader that stopped in between would leave the wait to its timeout
+            let listening = !*self.closed.borrow() && !self.reader.is_finished();
+            let wrote = matches!(tokio::time::timeout_at(deadline, self.write(&msg)).await, Ok(Ok(())));
+            if wrote && listening {
+                let heard = matches!(tokio::time::timeout_at(deadline, acked).await, Ok(Ok(())));
+                tracing::debug!("remoteAXService: farewell {}", if heard { "acknowledged" } else { "unanswered" });
+            }
+            self.waiter.lock().unwrap_or_else(|p| p.into_inner()).take();
         }
-        let no = archive::encode_scalar(Value::Boolean(false));
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], false);
-        let _ = tokio::time::timeout(budget.min(Duration::from_secs(1)), async {
-            send(&mut *self.writer.lock().await, &msg).await
-        })
-        .await;
         self.reader.abort();
+    }
+
+    /// [`Self::close`], then waits for the reader to let go of the stream: once this returns nothing holds it any
+    /// more, so its close (the FIN) is queued on the tunnel before whatever the caller does next, such as closing
+    /// the tunnel
+    pub async fn close_and_release(mut self) {
+        self.close().await;
+        let _ = (&mut self.reader).await;
     }
 }
 
@@ -1161,6 +1237,10 @@ mod tests {
         assert!(cancelled.await.is_err());
         assert!(s.is_closed(), "abandoned");
         assert!(matches!(s.request(request::FRONTMOST_APP, None, &[]).await, Err(AxError::Closed)));
+        // written whole, only its wait given up: the stream is sound and the reader stays for the farewell
+        assert!(!s.write_torn.load(Ordering::SeqCst));
+        assert!(!s.reader.is_finished());
+        s.close_within(Duration::from_millis(50)).await;
         // nothing reads or answers on that stream any more
         tokio::time::timeout(Duration::from_secs(1), async {
             while !s.reader.is_finished() {
@@ -1169,6 +1249,155 @@ mod tests {
         })
         .await
         .expect("the reader stopped");
+    }
+
+    /// What a farewell phone does when `clientNeedsAccessibility: NO` arrives
+    #[derive(Clone, Copy)]
+    enum Farewell {
+        /// Acknowledges it after this long
+        AckAfter(Duration),
+        /// Never answers it
+        Ignore,
+        /// First sends what must not count as its acknowledgement (a late translator answer, an invocation of the
+        /// phone's own numbered like it, the reply to another message of ours), then acknowledges it after this long
+        DecoysThenAckAfter(Duration),
+    }
+
+    /// A phone that answers the handshake and leaves requests unanswered; every `clientNeedsAccessibility: NO` it reads
+    /// is reported on the returned channel (its `expects_reply` flag), then handled as `farewell` says
+    async fn farewell_phone(farewell: Farewell) -> (Session<tokio::io::DuplexStream>, mpsc::UnboundedReceiver<bool>) {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") if f.first_arg() == Some(Obj::Bool(false)) => {
+                        let _ = seen_tx.send(f.expects_reply);
+                        let wait = match farewell {
+                            Farewell::Ignore => continue,
+                            Farewell::AckAfter(d) => d,
+                            Farewell::DecoysThenAckAfter(d) => {
+                                let obj = ObjectRef { pid: 1, id: 1, is_app: true };
+                                let late = vec![archive::encode_data(&encode_app_object_reply(obj))];
+                                let mut own = dtx::invocation(f.identifier, "hostAPIVersion", Vec::new(), true);
+                                own.extend(dtx::invocation(f.identifier, "processDataFromRemoteDevice:", late, false));
+                                let earlier = Frame { identifier: f.identifier - 1, ..f.clone() };
+                                own.extend(dtx::reply(&earlier, None));
+                                let _ = send(&mut w, &own).await;
+                                d
+                            }
+                        };
+                        tokio::time::sleep(wait).await;
+                        let _ = send(&mut w, &dtx::reply(&f, None)).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (Session::connect(ours, Duration::from_secs(2)).await.unwrap(), seen)
+    }
+
+    /// The next farewell the phone read (its `expects_reply` flag), if one comes within a second
+    async fn heard(seen: &mut mpsc::UnboundedReceiver<bool>) -> Option<bool> {
+        tokio::time::timeout(Duration::from_secs(1), seen.recv()).await.ok().flatten()
+    }
+
+    /// The farewell asks for a reply and closing waits until it comes: only then is it known to have arrived
+    #[tokio::test]
+    async fn close_waits_for_the_farewell_to_be_acknowledged() {
+        let (s, mut seen) = farewell_phone(Farewell::AckAfter(Duration::from_millis(150))).await;
+        let t0 = Instant::now();
+        s.close().await;
+        let took = t0.elapsed();
+        assert_eq!(heard(&mut seen).await, Some(true), "sent once, asking for a reply");
+        assert!(took >= Duration::from_millis(150), "returned before the acknowledgement: {took:?}");
+        assert!(took < Duration::from_millis(900), "kept waiting after the acknowledgement: {took:?}");
+    }
+
+    /// A phone that never acknowledges keeps closing no longer than its budget
+    #[tokio::test]
+    async fn an_unanswered_farewell_ends_with_the_budget() {
+        let (s, mut seen) = farewell_phone(Farewell::Ignore).await;
+        let t0 = Instant::now();
+        s.close_within(Duration::from_millis(200)).await;
+        let took = t0.elapsed();
+        assert_eq!(heard(&mut seen).await, Some(true));
+        assert!(took >= Duration::from_millis(190) && took < Duration::from_millis(500), "{took:?}");
+        // a zero budget writes nothing and does not wait
+        let (s, mut seen) = farewell_phone(Farewell::Ignore).await;
+        let t0 = Instant::now();
+        s.close_within(Duration::ZERO).await;
+        assert!(t0.elapsed() < Duration::from_millis(100), "{:?}", t0.elapsed());
+        drop(s);
+        assert_eq!(heard(&mut seen).await, None, "no farewell");
+    }
+
+    /// A request written whole whose wait was given up (an action interrupting a background check) abandons the
+    /// session, but the stream is sound: the farewell still goes out and is acknowledged
+    #[tokio::test]
+    async fn an_abandoned_wait_still_says_goodbye() {
+        let (s, mut seen) = farewell_phone(Farewell::AckAfter(Duration::ZERO)).await;
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), s.request(request::FRONTMOST_APP, None, &[]));
+        assert!(cancelled.await.is_err());
+        assert!(s.is_closed(), "abandoned");
+        let t0 = Instant::now();
+        s.close().await;
+        assert_eq!(heard(&mut seen).await, Some(true));
+        assert!(t0.elapsed() < Duration::from_millis(500), "acknowledged at once: {:?}", t0.elapsed());
+    }
+
+    /// Answers that were waiting elsewhere (a late translator answer, the phone's own invocations, a reply to an
+    /// earlier message) are not taken for the farewell's acknowledgement
+    #[tokio::test]
+    async fn only_the_farewells_own_reply_acknowledges_it() {
+        let (s, mut seen) = farewell_phone(Farewell::DecoysThenAckAfter(Duration::from_millis(200))).await;
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), s.request(request::FRONTMOST_APP, None, &[]));
+        assert!(cancelled.await.is_err());
+        let t0 = Instant::now();
+        s.close().await;
+        let took = t0.elapsed();
+        assert_eq!(heard(&mut seen).await, Some(true));
+        assert!(took >= Duration::from_millis(200), "a decoy ended the wait: {took:?}");
+        assert!(took < Duration::from_millis(900), "{took:?}");
+    }
+
+    /// A write cut off halfway may leave half a message on the stream: nothing more is written, not even the
+    /// farewell, and closing does not wait
+    #[tokio::test]
+    async fn a_torn_write_skips_the_farewell() {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (resume_tx, resume) = tokio::sync::oneshot::channel::<()>();
+        let phone = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => break,
+                    _ => {}
+                }
+            }
+            // stop reading so the next write stalls, then take whatever else comes until the stream ends
+            let _ = resume.await;
+            let mut rest = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut r, &mut rest).await;
+            rest
+        });
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(s.frontmost_app_within(Duration::from_millis(80)).await, Err(AxError::Io(_))));
+        assert!(s.is_closed() && s.write_torn.load(Ordering::SeqCst));
+        let _ = resume_tx.send(());
+        let t0 = Instant::now();
+        s.close_and_release().await;
+        assert!(t0.elapsed() < Duration::from_millis(100), "{:?}", t0.elapsed());
+        let rest = tokio::time::timeout(Duration::from_secs(1), phone).await.expect("stream ended").unwrap();
+        let needle = b"clientNeedsAccessibility";
+        assert!(!rest.windows(needle.len()).any(|w| w == needle), "a farewell followed the torn write");
     }
 
     /// Not answered in time (the service is stuck, which the daemon may restart it for): the request was written

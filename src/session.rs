@@ -170,7 +170,11 @@ impl BridgeSession {
 
     async fn ensure_ax(&mut self) -> Result<&ictl_ax::Session<Box<dyn ReadWrite>>, String> {
         if self.ax.as_ref().is_none_or(|s| s.is_closed()) {
-            self.ax = None;
+            // A closed session still says goodbye when its stream is sound (an abandoned wait): otherwise the phone
+            // goes on serving accessibility for a client that is gone
+            if let Some(old) = self.ax.take() {
+                old.close_within(Duration::from_millis(500)).await;
+            }
             let port = self
                 .tunnel
                 .handshake
@@ -1100,8 +1104,10 @@ impl BridgeSession {
 
     pub async fn shutdown(&mut self) {
         self.pause_media().await;
+        // the farewell acknowledged (or timed out) and the stream let go before the tunnel goes: closing it drops
+        // whatever it has not delivered yet
         if let Some(a) = self.ax.take() {
-            a.close().await;
+            a.close_and_release().await;
         }
         self.screenshot = None;
         self.app_service = None;
